@@ -198,7 +198,7 @@ const ollamaBase = (ctx) => String(ctx.cfg.ollama).replace(/\/+$/, '');
 
 async function chat(ctx, { model, system, user, images, format, max }) {
   const body = {
-    model, stream: false, keep_alive: '30m', options: { num_ctx: 4096, ...(max ? { num_predict: max } : {}) },
+    model, stream: false, keep_alive: '2m', options: { num_ctx: 4096, ...(max ? { num_predict: max } : {}) },
     messages: [{ role: 'system', content: system }, { role: 'user', content: user, ...(images && images.length ? { images } : {}) }],
     ...(format ? { format } : {}),
   };

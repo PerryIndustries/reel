@@ -221,7 +221,7 @@ test('a caption job writes posts.caption and the photo is described once per ite
   assert.match(capCall.messages[1].content, /red dress on a balcony/);
   assert.match(capCall.messages[0].content, /Everyone in it is an adult/);
   assert.equal(capCall.stream, false);
-  assert.equal(capCall.keep_alive, '30m');
+  assert.equal(capCall.keep_alive, '2m');
   assert.equal(capCall.options.num_ctx, 4096);
   assert.equal(capCall.model, 'rp');
 });
