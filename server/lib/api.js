@@ -101,6 +101,7 @@ export function routes(router, ctx) {
   };
 
   router.add('GET', '/reel/api/feed', (req, res, params, query) => paged('home', query, Date.now()));
+  router.add('GET', '/reel/api/all', (req, res, params, query) => paged('all', query, Date.now()));
   router.add('GET', '/reel/api/reels', (req, res, params, query) => paged('reels', query, Date.now()));
   router.add('GET', '/reel/api/explore', (req, res, params, query) => paged('explore', query, Date.now()));
 

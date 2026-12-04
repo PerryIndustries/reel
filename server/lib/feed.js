@@ -1,10 +1,12 @@
-// Feed streams: the endless scroll behind home, reels, explore and a profile grid.
+// Feed streams: the endless scroll behind home (Liked), all (Home's All button), reels, explore and a profile grid.
 // A stream is built once (a snapshot of the candidate posts), kept in memory for 6 h, and paged 8 cards at
 // a time. Every draw is weighted by weight(): not seen lately x likes x a recent heart x thumbs-down. Home deals only
 // files he favorited (see isFavorited) once there are FAV_HOME_MIN, a video after each photo while one is allowed. Reels and explore put new files (added in the last 7 days,
 // never seen) and favorites (see isFav) first, taking turns, within the dealing rules; files that arrive while a
 // stream is open join it. Home never deals two videos in a row while a photo card is left.
-// A thumbs-down buries a photo everywhere except a profile grid: each one cuts its odds 50x.
+// All is Home's other button: every file, new files and favorites first, the same video rule as Home.
+// A thumbs-down takes a file out of every stream but a profile grid, for good (Perry 2026-12-04: "the ones that I
+// dislike are just gone"), including a stream that is already open; undoing it brings the file back.
 import { publish, postNow, storiesFolder } from './scheduler.js';
 import { card } from './cards.js';
 
@@ -16,6 +18,9 @@ const SPACING = 3; // no same account within the last 3 cards (home / explore)
 // Home never deals a video right after a video while a photo card is left (photos may follow photos). A card is the
 // kind of its first, visible item. When the rules clash, the folder rule gives way first, then this one.
 const MAX_STREAMS = 200;
+// Home and All both get the video-after-photo rule
+const homeLike = (scope) => scope === 'home' || scope === 'all';
+const thumbedDown = (item) => Number(item.down) > 0;
 export const DOWN = 0.02; // odds kept per thumbs-down
 // New uploads first: a file added in the last 7 days that has never been seen (and never thumbed down) is dealt
 // ahead of everything else in home, reels and explore, within the spacing rules, until it is seen.
@@ -110,6 +115,7 @@ function candidates(ctx, scope) {
     if (!row) continue;
     const item = kept.has(first) ? { ...row, kept: 1 } : row;
     seenFirst.add(first);
+    if (!m && thumbedDown(item)) continue;
     out.push({ id: p.id, acct: p.acct, folder: item.folder ?? '', status: p.status, up_at: p.up_at, pinned: p.pinned, first, item });
   }
   if (m) return out;
@@ -119,7 +125,7 @@ function candidates(ctx, scope) {
     WHERE i.derived = 1 AND i.err IS NULL AND i.gone = 0 ${scope === 'reels' ? "AND i.kind = 'video'" : ''}
     AND i.key NOT IN (SELECT j.value FROM posts p, json_each(p.items) j WHERE p.status IN ('live','queued') AND p.kind <> 'story')`).all();
   for (const it of loose) {
-    if (seenFirst.has(it.key) || storiesFolder(it)) continue;
+    if (seenFirst.has(it.key) || storiesFolder(it) || thumbedDown(it)) continue;
     seenFirst.add(it.key);
     out.push({ id: null, acct: it.acct, folder: it.folder ?? '', status: 'loose', first: it.key, item: kept.has(it.key) ? { ...it, kept: 1 } : it });
   }
@@ -227,7 +233,7 @@ function pickOne(ctx, s, now) {
   // Only the cards passing both are in play; when none does, the folder rule is dropped, then the video rule too,
   // so a pool of only videos or only one folder keeps going (never end early).
   const prev = lastCard(ctx, s);
-  const kindOk = (c) => s.scope !== 'home' || prev == null || prev.kind !== 'video' || c.item.kind !== 'video';
+  const kindOk = (c) => !homeLike(s.scope) || prev == null || prev.kind !== 'video' || c.item.kind !== 'video';
   const sameFolder = (c) => prev == null || c.folder !== prev.folder;
   const both = (c) => kindOk(c) && sameFolder(c);
   const folderOk = s.pool.some(both) ? both : s.pool.some(kindOk) ? kindOk : s.pool.some(sameFolder) ? sameFolder : () => true;

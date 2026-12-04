@@ -148,6 +148,9 @@ main{padding-bottom:calc(var(--bar) + env(safe-area-inset-bottom,0px) + 20px);ma
 .pbio{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:2px}
 .plink{color:var(--link);font-weight:500}
 .pbtns{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:6px;margin-top:12px}
+.hometabs{display:flex;gap:8px;padding-top:4px;padding-bottom:10px}
+.htab{flex:1;padding:8px 0;border-radius:999px;font-weight:600;font-size:14px;background:var(--soft);color:var(--muted)}
+.htab.on{background:var(--fg);color:var(--bg)}
 .btn{background:var(--soft);border-radius:9px;padding:8px 12px;font-weight:600;font-size:14px;text-align:center;display:block;width:100%}
 .btn.primary{background:var(--accent);color:var(--accent-fg)}
 .btn.blue{background:#3b8cf6;color:#fff}
@@ -1056,7 +1059,7 @@ async function refreshFeed(){
   try {
     // if the PC can't be reached, leave what's on screen alone (the bar says why)
     try { await get("status"); } catch(e){ return; }
-    FS.home = null; S.stories = null; forgetStream("home");
+    FS.home = null; FS.homeAll = null; S.stories = null; forgetStream("home"); forgetStream("all");
     await Promise.all([loadAccounts().catch(() => {}), loadStories().catch(() => {})]);
     await new Promise(r => setTimeout(r, Math.max(0, 600 - (Date.now() - started))));
     if (route().name === "home") render();
@@ -1143,16 +1146,20 @@ function rememberStream(name, st){
 }
 const pageFetch = (base, name) => s => get(base + q({ stream: s.stream || (s.cursor === undefined ? startStreamId(name) : null), cursor: s.cursor }));
 
+// Home has two buttons: Liked (the files he hearted, the most hearted most often) and All (everything he has not
+// thumbed down). Each keeps its own scroll; the choice is remembered.
+const homeTab = () => (LS.get("homeTab", "fav") === "all" ? "all" : "fav");
 function vHome(v, r, stale){
   setTop(`<h1 class="logo">Reel</h1><a class="iconbtn dmicon" href="#/activity" aria-label="Activity">${I.heart}${S.actDot ? '<span class="dot"></span>' : ""}</a>`);
-  if (!FS.home) FS.home = newFeedState();
-  v.innerHTML = `<div id="tray">${trayHTML()}</div><div id="homefeed"></div><div id="feedmore" class="hint pad" style="text-align:center;padding:28px 0"></div>`;
+  const tab = homeTab(), all = tab === "all", key = all ? "homeAll" : "home";
+  if (!FS[key]) FS[key] = newFeedState();
+  v.innerHTML = `<div id="tray">${trayHTML()}</div><div class="hometabs pad"><button type="button" class="htab ${all ? "" : "on"}" data-hometab="fav">Liked</button><button type="button" class="htab ${all ? "on" : ""}" data-hometab="all">All</button></div><div id="homefeed"></div><div id="feedmore" class="hint pad" style="text-align:center;padding:28px 0"></div>`;
   if (S.stories === null) loadStories().then(() => { const t = $("#tray"); if (!stale() && t) t.innerHTML = trayHTML(); }).catch(() => {});
-  const fs = FS.home;
+  const fs = FS[key];
   feed = new Feed(fs, $("#homefeed"), $("#feedmore"), {
     html: c => cardHTML(c, true),
-    fetch: pageFetch("feed", "home"),
-    saved: st => rememberStream("home", st),
+    fetch: all ? pageFetch("all", "all") : pageFetch("feed", "home"),
+    saved: st => rememberStream(all ? "all" : "home", st),
     after: st => { if (!st.items.length && !stale()) $("#homefeed").innerHTML = `<div class="empty"><h2>Nothing posted yet</h2><p>Your PC is still getting your library ready. Posts show up here by themselves.</p></div>`; },
   });
   if (fs.items.length) drawn = true;
@@ -1174,7 +1181,7 @@ async function rateUp(id, card){
 function foldCard(el){
   el.querySelectorAll("video").forEach(x => { VM.unload(x); playedVids.delete(x); });
   el.dataset.was = el.innerHTML; el.classList.add("less");
-  el.innerHTML = `<div class="pad lessbar"><span>Got it, you'll see this less.</span><button type="button" class="link" data-undown="${esc(el.dataset.post)}">Undo</button></div>`;
+  el.innerHTML = `<div class="pad lessbar"><span>Got it, you won't see this again.</span><button type="button" class="link" data-undown="${esc(el.dataset.post)}">Undo</button></div>`;
 }
 async function rateDown(id, card){
   const el = card || document.querySelector(`[data-post="${CSS.escape(id)}"]`); if (!el) return;
@@ -1851,7 +1858,7 @@ document.addEventListener("click", async e => {
   if (t.dataset.rdown){
     const c = RV && RV.cards.find(x => x.id === t.dataset.rdown); if (!c) return;
     c.less = !c.less; t.className = c.less ? "liked" : "";
-    if (c.less){ toast("Got it, you'll see this less."); rv.scrollTo({ top: (RV.k + 1) * rv.clientHeight, behavior: "smooth" }); }
+    if (c.less){ toast("Got it, you won't see this again."); rv.scrollTo({ top: (RV.k + 1) * rv.clientHeight, behavior: "smooth" }); }
     try { await Promise.all(c.media.map(m => send("POST", "taste", { item: m.item, vote: c.less ? "down" : "undo" }))); }
     catch(err){ if (!isDown(err)) toast("Couldn't save that: " + err.message); }
     return;
@@ -2152,6 +2159,11 @@ document.addEventListener("click", async e => {
   if (d.reelopen){ openReelsFor(d.reelopen); return; }
   if (d.href){ e.preventDefault(); go(d.href); return; }
   if ("back" in d){ if (history.length > 1) history.back(); else go("#/"); return; }
+  if (d.hometab){
+    if (d.hometab !== homeTab()){ LS.set("homeTab", d.hometab); window.scrollTo(0, 0); render(); }
+    else refreshFeed();
+    return;
+  }
   if (d.tab === "home"){
     if (route().name !== "home") go("#/");
     refreshFeed();
@@ -2224,7 +2236,7 @@ document.addEventListener("click", async e => {
   }
   if ("delacc" in d){
     if (d.armed !== "1"){ d.armed = "1"; t.textContent = "Tap again to remove this account"; return; }
-    try { await send("DELETE", "acct/" + encodeURIComponent(A().id)); await loadAccounts(); FS.home = null; toast("Account removed"); go("#/me"); render(); }
+    try { await send("DELETE", "acct/" + encodeURIComponent(A().id)); await loadAccounts(); FS.home = null; FS.homeAll = null; toast("Account removed"); go("#/me"); render(); }
     catch(err){ if (!isDown(err)) toast(err.message); }
     return;
   }

@@ -99,6 +99,21 @@ try {
     return `${n} cards, ${await page.evaluate(() => document.querySelectorAll('.tray .st').length)} stories`;
   });
 
+  await check('Home has Liked and All buttons: All fetches the all stream, Liked comes back, the choice sticks', async () => {
+    const tabs = await page.evaluate(() => [...document.querySelectorAll('.hometabs .htab')].map((x) => x.textContent + (x.classList.contains('on') ? '*' : '')));
+    if (tabs.join() !== 'Liked*,All') throw new Error('buttons: ' + tabs.join());
+    await page.click('[data-hometab="all"]');
+    await waitFor(() => sawGet('/api/all'), 6000, 'GET all');
+    await waitFor(() => page.evaluate(() => document.querySelectorAll('#homefeed article.post').length > 0 && document.querySelector('[data-hometab="all"]').classList.contains('on')), 8000, 'All cards');
+    const stored = await page.evaluate(() => localStorage.getItem('reel2-homeTab') ?? Object.keys(localStorage).filter((k) => /homeTab/.test(k)).map((k) => localStorage.getItem(k)).join());
+    if (!/all/.test(stored)) throw new Error('choice not stored: ' + stored);
+    await page.click('[data-hometab="fav"]');
+    await waitFor(() => page.evaluate(() => document.querySelector('[data-hometab="fav"]').classList.contains('on') && document.querySelectorAll('#homefeed article.post').length > 0), 8000, 'Liked cards');
+    // PHONE_CHECK_SHOT=<file.png>: a picture of the top of Home (the made-up world only)
+    if (process.env.PHONE_CHECK_SHOT) { await page.waitForTimeout(600); await page.screenshot({ path: process.env.PHONE_CHECK_SHOT }); }
+    return tabs.join();
+  });
+
   await check('Home pages in more cards while scrolling', async () => {
     const before = await page.evaluate(() => FS.home.items.length);
     await page.evaluate(() => window.scrollBy(0, 4000));

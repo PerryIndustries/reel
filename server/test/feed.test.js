@@ -766,3 +766,65 @@ test('home: under 24 favorites it stays on the normal mix; from 24 it is favorit
   assert.equal(keys.length, 24);
   assert.ok(keys.every((k) => k.startsWith('fav')));
 });
+
+// ---- Home's two buttons: Liked (home) and All (all) ---------------------------------------------------------
+// fails if All is favorites-only, skips loose or unhearted files, or deals a thumbed-down file
+test('all deals every file but the thumbed-down ones, hearted or not, new files first', (t) => {
+  const ctx = makeCtx(t, 71);
+  for (let a = 0; a < 6; a++) {
+    addAcct(ctx, `a${a}`);
+    for (let i = 0; i < 4; i++) addFile(ctx, `fav${a}_${i}`, `a${a}`, { up: 2 });
+    addFile(ctx, `plain${a}`, `a${a}`);
+    addFile(ctx, `down${a}`, `a${a}`, { up: 3, down: 1 });
+    addFile(ctx, `new${a}`, `a${a}`, { seenAt: null, addedAt: T - H });
+  }
+  addNew(ctx, 'loose0', 'a0', { post: false });
+  addNew(ctx, 'loosedown', 'a1', { post: false });
+  ctx.db.prepare("UPDATE items SET down = 1 WHERE key = 'loosedown'").run();
+  const keys = drain(ctx, 'all').map(firstKey);
+  assert.equal(keys.length, 6 * 6 + 1, keys.join());
+  assert.ok(!keys.some((k) => k.startsWith('down') || k === 'loosedown'));
+  assert.ok(keys.includes('loose0') && keys.includes('plain0'));
+  assert.ok(keys.slice(0, 7).filter((k) => k.startsWith('new') || k === 'loose0').length >= 4, `new files lead: ${keys.slice(0, 7)}`);
+  const home = drain(ctx, 'home').map(firstKey);
+  assert.ok(home.every((k) => k.startsWith('fav')), 'Liked stays favorites only');
+});
+
+// fails if All does not get Home's video rule
+test('all: a video is never followed by a video while a photo card is left', (t) => {
+  const ctx = makeCtx(t, 72);
+  mixedHome(ctx, { videos: 6, photos: 4 });
+  const k = kinds(ctx, drain(ctx, 'all'));
+  assert.equal(k.length, 60);
+  assert.equal(videoAfterVideoWithPhotosLeft(k), false, k);
+});
+
+// fails if a thumbs-down only lowers the odds (DOWN weight) instead of removing the file
+for (const scope of ['all', 'explore', 'reels']) {
+  test(`${scope}: a thumbed-down file never comes up, even in a stream opened before the vote`, (t) => {
+    const ctx = makeCtx(t, 73);
+    for (let a = 0; a < 6; a++) {
+      addAcct(ctx, `a${a}`);
+      for (let i = 0; i < 5; i++) addFile(ctx, `f${a}_${i}`, `a${a}`, { kind: scope === 'reels' ? 'video' : 'photo', postKind: scope === 'reels' ? 'reel' : 'post', down: i === 0 ? 1 : 0 });
+    }
+    const keys = drain(ctx, scope).map(firstKey);
+    assert.equal(keys.length, 24);
+    assert.ok(!keys.some((k) => /_0$/.test(k)));
+    const id = newStream(ctx, scope, T);
+    ctx.db.prepare("UPDATE items SET down = 1 WHERE substr(key, -2) = '_1'").run();
+    const later = [];
+    let cursor = null;
+    do { const pg = page(ctx, id, cursor, T); later.push(...pg.cards.map(firstKey)); cursor = pg.cursor; } while (cursor != null);
+    assert.equal(later.length, 18, later.join());
+    assert.ok(!later.some((k) => /_[01]$/.test(k)));
+  });
+}
+
+// a profile grid is the account's page: it still shows everything that is up
+test('a profile grid still shows a thumbed-down post', (t) => {
+  const ctx = makeCtx(t, 74);
+  addAcct(ctx, 'a0');
+  addFile(ctx, 'x0', 'a0', { down: 2 });
+  addFile(ctx, 'x1', 'a0');
+  assert.deepEqual(drain(ctx, 'acct:a0').map(firstKey).sort(), ['x0', 'x1']);
+});

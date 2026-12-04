@@ -110,7 +110,7 @@ test('feed pages 8 cards, continues by stream+cursor, and an unknown stream star
   assert.equal(r3.status, 200);
   assert.notEqual(r3.body.stream, 'gone');
   assert.equal(r3.body.cards.length, 8);
-  for (const path of ['reels', 'explore']) assert.equal((await getJson(`${base}/reel/api/${path}`)).status, 200);
+  for (const path of ['all', 'reels', 'explore']) assert.equal((await getJson(`${base}/reel/api/${path}`)).status, 200);
 });
 
 test('GET acct/:id is the profile page next to the PUT/DELETE routes of accounts.js', async (t) => {
