@@ -23,7 +23,7 @@ function seeded(seed) {
 
 function makeCtx(t, seed = 1) {
   const env = tempEnv();
-  const cfg = loadConfig(env);
+  const cfg = { ...loadConfig(env), dms: true }; // DMs are off by default; these tests are about them
   const db = openDb(cfg.dbPath);
   const ctx = { cfg, db, log: () => {}, state: {}, ticks: [], hooks: { gone: [], dmWritten: [] }, rand: seeded(seed) };
   t.after(() => { try { db.close(); } catch { /* closed */ } removeTempDir(env.REEL_DATA); });
@@ -213,4 +213,14 @@ test('a fan id containing % is read back as sent, and the opener cursor never mo
   dms.fanOpeners(ctx, T + D);
   dms.fanOpeners(ctx, T);
   assert.equal(getSetting(ctx.db, 'dmOpenAt:a1', null), T + D);
+});
+
+test('with DMs off (the default) start adds no dms tick and drops waiting dm turns', (t) => {
+  const ctx = makeCtx(t);
+  ctx.cfg.dms = false;
+  ctx.db.prepare("INSERT INTO writer_jobs(kind, ref, prio, due_at, status, tries, created_at) VALUES ('dm', 'a|f', 2, 0, 'todo', 0, 0)").run();
+  dms.start(ctx);
+  assert.equal(ctx.ticks.length, 0);
+  assert.equal(ctx.db.prepare("SELECT count(*) n FROM writer_jobs WHERE kind = 'dm'").get().n, 0);
+  assert.equal(loadConfig(tempEnv()).dms, false);
 });

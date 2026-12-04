@@ -81,9 +81,12 @@ try {
   });
   const page = await ctx.newPage();
   const posts = [];
+  const gets = [];
   const pageErrors = [];
+  page.on('request', (r) => { if (r.method() === 'GET') gets.push(new URL(r.url()).pathname); });
   page.on('request', (r) => { if (r.method() !== 'GET') posts.push({ method: r.method(), url: new URL(r.url()).pathname, body: r.postData() || '' }); });
   page.on('pageerror', (e) => pageErrors.push(String(e && e.message || e)));
+  const sawGet = (tail) => gets.some((u) => u.endsWith(tail));
   const sawPost = (method, tail, pred) => posts.find((p) => p.method === method && p.url.endsWith(tail) && (!pred || pred(p.body ? JSON.parse(p.body) : {})));
 
   await page.goto(base, { waitUntil: 'domcontentloaded' });
@@ -818,14 +821,17 @@ try {
     await waitFor(() => sawPost('POST', '/api/comment', (b) => b.text === 'phone check hello'), 5000, 'POST comment');
   });
 
-  await check('Messages list a chat and sending sends POST dm', async () => {
-    await page.goto(base + '#/dm/' + seeded.ownAccount);
-    await page.waitForSelector('.dmrow', { timeout: 8000 });
-    await page.locator('.dmrow').first().click();
-    await page.waitForSelector('.bub', { timeout: 6000 });
-    await page.fill('#dmin', 'hi from the phone check');
-    await page.click('[data-dmsend]');
-    await waitFor(() => sawPost('POST', '/api/dm', (b) => b.text === 'hi from the phone check' && b.acct === seeded.ownAccount), 5000, 'POST dm');
+  await check('DMs are gone: no Messages tab or profile button, and the app never asks for dms', async () => {
+    await page.goto(base + '#/acct/' + seeded.ownAccount);
+    await page.waitForSelector('.tabbar [data-tab="home"]', { timeout: 8000 });
+    await page.waitForTimeout(800);
+    const left = await page.evaluate(() => ({
+      tab: document.querySelectorAll('.tabbar [data-tab="dm"]').length,
+      btn: [...document.querySelectorAll('a.btn')].filter((x) => /Messages/.test(x.textContent)).length,
+      tabs: document.querySelectorAll('.tabbar [data-tab]').length,
+    }));
+    if (left.tab || left.btn || left.tabs !== 4) throw new Error('messages still showing: ' + JSON.stringify(left));
+    if (sawGet('/api/dms')) throw new Error('the app still fetched /api/dms');
   });
 
   await check('Activity lists rows', async () => {

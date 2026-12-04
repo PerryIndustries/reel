@@ -18,7 +18,7 @@ function tempDir(t) {
   return { dir, dbPath: path.join(dir, 'reel.db'), open: (p = path.join(dir, 'reel.db')) => { const db = openDb(p); dbs.push(db); return db; } };
 }
 
-const TABLES = ['accounts', 'activity', 'comments', 'convos', 'dms', 'items', 'posts', 'settings', 'writer_jobs'];
+const TABLES = ['accounts', 'activity', 'comments', 'convos', 'dms', 'item_text', 'items', 'posts', 'settings', 'writer_jobs'];
 
 test('openDb creates every table in WAL mode', (t) => {
   const db = tempDir(t).open();

@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getSetting, setSetting, tx } from './db.js';
 import { derivedPaths } from './derive.js';
+import { bankOf, saveBank } from './textbank.js';
 
 const MIN = 60_000;
 const H = 3600_000;
@@ -21,7 +22,7 @@ export function hashStr(s) { let h = 2166136261; for (let i = 0; i < s.length; i
 export function rng(seed) { let a = seed >>> 0; return () => { a = (a + 0x6D2B79F5) >>> 0; let t = a; t = Math.imul(t ^ t >>> 15, t | 1); t ^= t + Math.imul(t ^ t >>> 7, t | 61); return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
 const pick = (l, r) => l[Math.floor(r() * l.length)];
 const hasText = (t) => !!(t && String(t).trim());
-const normT = (t) => String(t || '').toLowerCase().replace(/[^\p{L}\p{N} ]/gu, ' ').replace(/\s+/g, ' ').trim();
+export const normT = (t) => String(t || '').toLowerCase().replace(/[^\p{L}\p{N} ]/gu, ' ').replace(/\s+/g, ' ').trim();
 const cleanLine = (t) => String(t || '').replace(/^["'“]+|["'”]+$/g, '').trim();
 // One line each; drops a "gamer:" style label or a note in brackets that a model sometimes adds.
 const listLines = (out) => String(out || '').split('\n').map((x) => cleanLine(x.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '').replace(/^@[\w.]+:\s*/, '').replace(/^[a-z][a-z' ]{1,22}:\s+(?=\S+ \S)/i, '').replace(/\s*\([^)]*\)\s*$/, ''))).filter((x) => x && !/^\(/.test(x));
@@ -125,8 +126,9 @@ const mem = new WeakMap();
 const memOf = (ctx) => { let m = mem.get(ctx); if (!m) { m = { style: null, statKey: null, missingLogged: false, pingAt: null, pfps: undefined }; mem.set(ctx, m); } return m; };
 
 /* ================= style ================= */
-// The style file on the PC. Re-read when the file changes, applied only when its `ver` changes; a new ver
-// (after the first one this data dir saw) queues a rewrite of every live post, newest first.
+// The style file on the PC. Re-read when the file changes, applied only when its `ver` changes. A new ver no
+// longer rewrites live posts: each file's text is written once and kept (textbank.js), so only files written
+// after the change use the new style.
 export function loadStyle(ctx, now = Date.now()) {
   const m = memOf(ctx);
   let st;
@@ -153,15 +155,8 @@ export function loadStyle(ctx, now = Date.now()) {
   const prev = getSetting(ctx.db, 'writerStyleVer', null);
   if (prev !== j.ver) {
     setSetting(ctx.db, 'writerStyleVer', j.ver);
-    if (prev != null) queueRewrites(ctx, now);
   }
   return j;
-}
-
-function queueRewrites(ctx, now) {
-  const live = ctx.db.prepare("SELECT id FROM posts WHERE status = 'live' ORDER BY up_at DESC").all();
-  tx(ctx.db, () => live.forEach((p, k) => enqueue(ctx, 'rewrite', p.id, 5, now + k, null)));
-  ctx.log('info', `writer: style ver ${ctx.state.styleVer}, rewriting ${live.length} live posts`);
 }
 
 /* ================= queue ================= */
@@ -429,6 +424,15 @@ async function writeComments(ctx, { post, a, acct, style, desc, item }) {
   const pool = shuffled(linesFor(ctx, 'comment', acct), r).filter((x) => { const k = normT(x); if (taken.has(k) || k === cap) return false; taken.add(k); return true; });
   const all = shuffled([...written, ...pool.slice(0, want - written.length)], r);
   await storeComments(ctx, { post, acct, all, r });
+  if (written.length && item) saveBank(ctx.db, item.key, { comments: all });
+}
+
+// A file's stored comments under this post: same texts, new order, authors and times (from the post seed).
+async function reuseComments(ctx, post, acct, texts) {
+  const r = rng(((post.seed >>> 0) ^ 0x85ebca6b) >>> 0);
+  const cap = normT(post.caption);
+  const all = shuffled(texts.filter((t) => normT(t) !== cap), r);
+  if (all.length) await storeComments(ctx, { post, acct, all, r });
 }
 
 // Gives each text a fan author and a time, and replaces the post's generated comments (never `mine` or owner replies).
@@ -566,7 +570,7 @@ async function writeDm(ctx, job, now) {
 /* ================= jobs ================= */
 async function doJob(ctx, job, now) {
   const style = loadStyle(ctx, now);
-  if (job.kind === 'dm') return writeDm(ctx, job, now);
+  if (job.kind === 'dm') return ctx.cfg?.dms ? writeDm(ctx, job, now) : undefined;
   if (job.kind === 'describe') {
     await describe(ctx, ctx.db.prepare('SELECT * FROM items WHERE key = ?').get(job.ref) || null, style);
     return;
@@ -576,17 +580,25 @@ async function doJob(ctx, job, now) {
   const acct = acctRow(ctx, post.acct);
   const a = prefsOf(acct);
   const item = firstItem(ctx, post);
-  const desc = await describe(ctx, item, style);
+  // the file's stored text first: the model is only asked for what the file has never had
+  const bank = item ? bankOf(ctx.db, item.key) : null;
+  let desc;
+  const look = async () => (desc ??= await describe(ctx, item, style));
   if (job.kind === 'story' || (job.kind === 'rewrite' && post.kind === 'story')) {
-    const c = await writeLine(ctx, { post, a, style, part: 'story', desc, item, jobId: job.id });
+    const c = bank?.story || await writeLine(ctx, { post, a, style, part: 'story', desc: await look(), item, jobId: job.id });
     if (c) ctx.db.prepare('UPDATE posts SET story_text = ? WHERE id = ?').run(c, post.id);
+    if (c && item && !bank?.story) saveBank(ctx.db, item.key, { story: c });
     return;
   }
   if (job.kind === 'caption' || job.kind === 'rewrite') {
-    const c = await writeLine(ctx, { post, a, style, part: 'caption', desc, item, jobId: job.id });
+    const c = bank?.caption || await writeLine(ctx, { post, a, style, part: 'caption', desc: await look(), item, jobId: job.id });
     if (c) { ctx.db.prepare('UPDATE posts SET caption = ? WHERE id = ?').run(c, post.id); post.caption = c; }
+    if (c && item && !bank?.caption) saveBank(ctx.db, item.key, { caption: c });
   }
-  if (job.kind === 'comments' || job.kind === 'rewrite') await writeComments(ctx, { post, a, acct, style, desc, item });
+  if (job.kind === 'comments' || job.kind === 'rewrite') {
+    if (bank?.comments.length) await reuseComments(ctx, post, acct, bank.comments);
+    else await writeComments(ctx, { post, a, acct, style, desc: await look(), item });
+  }
 }
 
 // Runs one job to its end: done, or (Ollama down / any error) back to todo 5 min later with tries+1,

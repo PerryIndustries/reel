@@ -376,7 +376,6 @@ video.ov.on{opacity:1}
 <nav class="tabbar"><div class="in">
   <button type="button" data-tab="home" aria-label="Home"></button>
   <button type="button" data-tab="reels" aria-label="Reels"></button>
-  <button type="button" data-tab="dm" aria-label="Messages"></button>
   <button type="button" data-tab="explore" aria-label="Search"></button>
   <button type="button" data-tab="me" aria-label="Profile"></button>
 </div></nav>
@@ -1388,7 +1387,7 @@ async function vMe(v, r, stale){
   v.innerHTML = loadingHTML;
   await profileBody(v, a.id, tab, stale, {
     top: acctStrip(false),
-    buttons: x => `<a class="btn" href="#/edit">Edit profile</a><a class="btn" href="#/dm/${esc(x.id)}">Messages${unreadOf(x.id) ? ` (${unreadOf(x.id)})` : ""}</a><button class="btn" type="button" data-switch>${own().length > 1 ? "Switch account" : "Add account"}</button>`,
+    buttons: x => `<a class="btn" href="#/edit">Edit profile</a><button class="btn" type="button" data-switch>${own().length > 1 ? "Switch account" : "Add account"}</button>`,
     tabs: t => `<div class="ptabs" style="grid-template-columns:1fr 1fr"><button type="button" data-href="#/me" class="${t === "grid" ? "on" : ""}" aria-label="Posts">${I.grid}</button><button type="button" data-href="#/me/reels" class="${t === "reels" ? "on" : ""}" aria-label="Reels">${I.reels}</button></div>`,
   });
 }
@@ -1415,7 +1414,7 @@ async function vAll(v, r, stale){
     const a = j.acct, cards = [...j.pinned, ...j.page.cards.filter(c => !c.pinned)].filter(c => c.media.length).slice(0, 9);
     return `<section class="spec">` + profileHeader({
       av: storyRing(a, 86), posts: a.posts, followers: a.followers, following: a.following, name: `@${handleOf(a)}${a.name ? " · " + a.name : ""}`, bio: a.bio,
-      buttons: `<a class="btn" href="#/acct/${esc(a.id)}">Open profile</a><a class="btn" href="#/dm/${esc(a.id)}">Messages${unreadOf(a.id) ? ` (${unreadOf(a.id)})` : ""}</a>`,
+      buttons: `<a class="btn" href="#/acct/${esc(a.id)}">Open profile</a>`,
     }) + (cards.length ? `<div class="grid">${cards.map(c => tileFor(c, false)).join("")}</div>${a.posts > 9 ? `<a class="morec pad" style="display:block;padding:10px 16px" href="#/acct/${esc(a.id)}">See all ${a.posts} posts</a>` : ""}` : `<div class="hint pad" style="padding-bottom:14px">No posts yet.</div>`) + `</section>`;
   }).join("");
 }
@@ -1974,8 +1973,8 @@ async function vActivity(v, r, stale){
 const unreadOf = aid => S.dms.filter(d => d.acct === aid).reduce((n, d) => n + (d.unread || 0), 0);
 async function refreshMeta(){
   try {
-    const [dms, act] = await Promise.all([get("dms"), get("activity")]);
-    S.dms = dms; S.unread = dms.reduce((n, d) => n + (d.unread || 0), 0);
+    // DMs are scrapped (v102.18): only the activity dot is fetched
+    const act = await get("activity");
     const seen = LS.get("actseen", 0); S.actDot = act.some(e => e.at > seen);
     const b = document.querySelector('.tabbar [data-tab="dm"]');
     if (b){ const on = b.classList.contains("on"); b.innerHTML = (on ? I.shareOn : I.share) + (S.unread ? `<b class="cnt">${S.unread > 99 ? "99+" : S.unread}</b>` : ""); }

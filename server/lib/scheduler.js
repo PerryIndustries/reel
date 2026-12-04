@@ -6,6 +6,7 @@
 import { allSettings, tx } from './db.js';
 import { hashStr, rng } from './accounts.js';
 import { enqueue, fallbackText } from './writer.js';
+import { bankOf } from './textbank.js';
 import { makeTargets, activityTick } from './engagement.js';
 
 const MIN = 60_000;
@@ -257,8 +258,9 @@ export function planStories(ctx, now) {
 }
 
 // ---- publishing --------------------------------------------------------------------------------------
-// Puts a queued post up: live from its due time, targets stored, a caption (the fallback when the writer has
-// not written one yet, with a rewrite queued), comments queued. Returns the post row, null when it is not
+// Puts a queued post up: live from its due time, targets stored, a caption (the file's stored one; else the
+// fallback when the writer has not written one yet, with a rewrite queued), comments queued (the writer takes
+// the file's stored comments when it has them, without the model). Returns the post row, null when it is not
 // queued or its account is gone.
 export function publish(ctx, postId, now) {
   const { db } = ctx;
@@ -271,9 +273,12 @@ export function publish(ctx, postId, now) {
   let caption = post.caption || '';
   let storyText = post.story_text || '';
   let needRewrite = false;
+  const bank = bankOf(db, parseItems(post.items)[0]);
   if (story) {
+    if (!storyText && bank?.story) storyText = bank.story;
     if (!storyText) { storyText = fallbackText(ctx, 'story', acct) || ''; needRewrite = true; }
-  } else if (!caption) {
+  } else if (!caption && bank?.caption) caption = bank.caption;
+  else if (!caption) {
     caption = fallbackText(ctx, 'caption', acct) || '';
     needRewrite = true;
   }

@@ -6,6 +6,7 @@ import { tempEnv, removeTempDir } from './helpers.js';
 import { loadConfig } from '../lib/config.js';
 import { openDb, setSetting } from '../lib/db.js';
 import * as sched from '../lib/scheduler.js';
+import { saveBank } from '../lib/textbank.js';
 
 const H = 3600_000;
 const D = 24 * H;
@@ -182,6 +183,21 @@ test('publish makes the post live at its due time with targets, the fallback cap
   assert.ok(targets.likes > 0 && targets.comments >= 3);
   assert.deepEqual(jobs(ctx, 'rewrite'), ['q1']);
   assert.equal(sched.publish(ctx, 'q1', T), null, 'a live post is not published twice');
+});
+
+test("publish takes the file's stored caption and story line, with no rewrite", (t) => {
+  const ctx = makeCtx(t);
+  addAcct(ctx, 'a1', true, { own: { captions: ['fallback line'], comments: [], stories: ['story line'] } });
+  addItem(ctx, 'k1', 'a1');
+  addItem(ctx, 'k2', 'a1');
+  saveBank(ctx.db, 'k1', { caption: 'stored cap', story: 'stored story' });
+  addPost(ctx, { id: 'q1', acct: 'a1', items: ['k1', 'k2'], status: 'queued', dueAt: T - 1000 });
+  addPost(ctx, { id: 's1', acct: 'a1', items: ['k1'], status: 'queued', dueAt: T - 1000, kind: 'story' });
+  ctx.db.prepare("UPDATE posts SET caption = '' WHERE id IN ('q1','s1')").run();
+  assert.equal(sched.publish(ctx, 'q1', T).caption, 'stored cap');
+  assert.equal(sched.publish(ctx, 's1', T).story_text, 'stored story');
+  assert.deepEqual(jobs(ctx, 'rewrite'), []);
+  assert.deepEqual(jobs(ctx, 'comments'), ['q1'], 'the writer fills comments from the stored ones');
 });
 
 test('publish keeps a caption the writer already wrote and queues comments instead of a rewrite', (t) => {

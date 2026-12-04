@@ -123,6 +123,14 @@ CREATE TABLE IF NOT EXISTS activity (
   text TEXT,
   at INT
 );
+-- a file's text, written once and reused by every post of it (textbank.js)
+CREATE TABLE IF NOT EXISTS item_text (
+  key TEXT PRIMARY KEY,
+  caption TEXT,
+  story TEXT,
+  comments TEXT,          -- json array of comment texts
+  at INT
+);
 CREATE TABLE IF NOT EXISTS settings (
   k TEXT PRIMARY KEY,
   v TEXT                  -- json

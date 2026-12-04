@@ -12,6 +12,7 @@ import { openDb } from '../lib/db.js';
 import { makeLog } from '../lib/log.js';
 import { derivedPaths } from '../lib/derive.js';
 import * as writer from '../lib/writer.js';
+import { bankOf, saveBank } from '../lib/textbank.js';
 
 const FIXTURE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'writer-style.json');
 const STYLE = JSON.parse(fs.readFileSync(FIXTURE, 'utf8'));
@@ -34,7 +35,7 @@ function makeCtx(t, ollama) {
   env.REEL_STYLE = path.join(env.REEL_DATA, 'style.json');
   fs.copyFileSync(FIXTURE, env.REEL_STYLE);
   if (ollama) env.REEL_OLLAMA = ollama;
-  const cfg = loadConfig(env);
+  const cfg = { ...loadConfig(env), dms: true }; // DMs are off by default; the dm tests turn them on
   const db = openDb(cfg.dbPath);
   const ctx = { cfg, db, log: makeLog(cfg.logDir), state: {}, ticks: [], hooks: { gone: [] }, rand: seeded(7) };
   t.after(() => { try { db.close(); } catch { /* closed */ } removeTempDir(env.REEL_DATA); });
@@ -387,7 +388,7 @@ test('the style is reloaded only when its ver changes', async (t) => {
   assert.equal(ctx.state.styleLoads, 2);
 });
 
-test('a new style ver queues a rewrite of every live post', async (t) => {
+test('a new style ver rewrites nothing: stored text is kept', async (t) => {
   const ctx = makeCtx(t, await deadUrl());
   addAcct(ctx, 'a1');
   addPost(ctx, 'p1', 'a1', ['i1'], { upAt: T - 2 * H });
@@ -397,9 +398,62 @@ test('a new style ver queues a rewrite of every live post', async (t) => {
   assert.equal(ctx.db.prepare("SELECT count(*) AS n FROM writer_jobs WHERE kind = 'rewrite'").get().n, 0);
   fs.writeFileSync(ctx.cfg.stylePath, JSON.stringify({ ...STYLE, ver: 1000 }));
   writer.loadStyle(ctx, T);
-  const jobs = ctx.db.prepare("SELECT ref, prio FROM writer_jobs WHERE kind = 'rewrite' AND status = 'todo' ORDER BY due_at").all();
-  assert.deepEqual(jobs.map((j) => j.ref), ['p2', 'p1']);
-  assert.ok(jobs.every((j) => j.prio === 5));
+  assert.equal(writer.loadStyle(ctx, T).ver, 1000);
+  assert.equal(ctx.db.prepare("SELECT count(*) AS n FROM writer_jobs WHERE kind = 'rewrite'").get().n, 0);
+});
+
+test("comments are written once per file: the file's next post reuses them without the model", async (t) => {
+  const s = await stubOllama(t, { reply: () => 'so pretty 😍\nmarry me\nstop it rn\nhow is this real' });
+  const ctx = makeCtx(t, s.url);
+  addAcct(ctx, 'a1');
+  addItem(ctx, 'i1', { desc: 'a mirror selfie' });
+  addPost(ctx, 'p1', 'a1', ['i1'], { upAt: T - H });
+  await writer.runJob(ctx, job(ctx, writer.enqueue(ctx, 'rewrite', 'p1', 4, T, null)), T);
+  const first = ctx.db.prepare("SELECT text FROM comments WHERE post = 'p1'").all().map((r) => r.text);
+  const bank = bankOf(ctx.db, 'i1');
+  assert.deepEqual([...bank.comments].sort(), [...first].sort());
+  assert.equal(bank.caption, post(ctx, 'p1').caption);
+  const asked = chatCalls(s).length;
+  assert.ok(asked > 0);
+  // the model is gone; the file's next post (another account, other seed) still gets its caption and comments
+  ctx.cfg.ollama = await deadUrl();
+  addAcct(ctx, 'a2');
+  addPost(ctx, 'p2', 'a2', ['i1'], { seed: 999 });
+  const id = writer.enqueue(ctx, 'rewrite', 'p2', 4, T, null);
+  assert.equal(await writer.runJob(ctx, job(ctx, id), T), true);
+  assert.equal(job(ctx, id).status, 'done');
+  assert.equal(post(ctx, 'p2').caption, bank.caption);
+  const again = ctx.db.prepare("SELECT text, author FROM comments WHERE post = 'p2'").all();
+  assert.deepEqual(again.map((r) => r.text).sort(), [...first].sort());
+  assert.equal(chatCalls(s).length, asked, 'no new model call');
+});
+
+test('a story job takes the stored story line and stores a written one', async (t) => {
+  const s = await stubOllama(t, { reply: () => 'bored, entertain me :3' });
+  const ctx = makeCtx(t, s.url);
+  addAcct(ctx, 'a1');
+  addItem(ctx, 'i1', { desc: '' });
+  addItem(ctx, 'i2', { desc: '' });
+  saveBank(ctx.db, 'i1', { story: 'kept line' });
+  addPost(ctx, 's1', 'a1', ['i1'], { kind: 'story' });
+  addPost(ctx, 's2', 'a1', ['i2'], { kind: 'story' });
+  await writer.runJob(ctx, job(ctx, writer.enqueue(ctx, 'story', 's1', 3, T, null)), T);
+  assert.equal(post(ctx, 's1').story_text, 'kept line');
+  assert.equal(chatCalls(s).length, 0);
+  await writer.runJob(ctx, job(ctx, writer.enqueue(ctx, 'story', 's2', 3, T, null)), T);
+  assert.equal(bankOf(ctx.db, 'i2').story, 'bored, entertain me :3');
+});
+
+test('with DMs off a dm job is dropped without asking the model', async (t) => {
+  const s = await stubOllama(t, { reply: () => JSON.stringify({ messages: ['hey'] }) });
+  const ctx = makeCtx(t, s.url);
+  ctx.cfg.dms = false;
+  addAcct(ctx, 'a1');
+  ctx.db.prepare("INSERT INTO convos(id, acct, fan, fan_handle, fan_pfp, state, next_at, unread) VALUES ('a1|f1', 'a1', 'f1', 'fan1', '', '{}', NULL, 0)").run();
+  const id = writer.enqueue(ctx, 'dm', 'a1|f1', 2, T, { who: 'fan', at: T });
+  assert.equal(await writer.runJob(ctx, job(ctx, id), T), true);
+  assert.equal(ctx.db.prepare('SELECT count(*) n FROM dms').get().n, 0);
+  assert.equal(chatCalls(s).length, 0);
 });
 
 test('pingOllama sets ollamaUp from /api/tags', async (t) => {

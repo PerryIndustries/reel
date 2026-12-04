@@ -197,9 +197,16 @@ function onWritten(ctx, { convo, who, ats, now }) {
 }
 
 /* ================= wiring ================= */
+// Fan DMs are off unless cfg.dms (REEL_DMS=1): no new chats or turns, and waiting turns are dropped. Old chats
+// stay readable through the routes.
 export function start(ctx) {
   ctx.hooks ??= {};
   ctx.hooks.dmWritten ??= [];
+  if (!ctx.cfg?.dms) {
+    const n = ctx.db.prepare("DELETE FROM writer_jobs WHERE kind = 'dm' AND status = 'todo'").run().changes;
+    if (n) ctx.log?.('info', `dms: off, dropped ${n} waiting turns`);
+    return;
+  }
   ctx.hooks.dmWritten.push(onWritten);
   ctx.ticks.push({
     name: 'dms',

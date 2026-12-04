@@ -10,7 +10,7 @@ import { makeRouter, sendError } from './lib/router.js';
 
 // Fixed module order. Each module may export start(ctx), routes(router, ctx) and stop(ctx).
 export const MODULES = [
-  'status', 'library', 'derive', 'accounts', 'scheduler', 'engagement', 'dms', 'writer',
+  'status', 'library', 'derive', 'accounts', 'scheduler', 'engagement', 'dms', 'textbank', 'writer',
   'feed', 'api', 'media', 'importer',
 ];
 

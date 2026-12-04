@@ -37,6 +37,8 @@ export function loadConfig(env = process.env) {
     ollama: env.REEL_OLLAMA || 'http://127.0.0.1:11434',
     stylePath: env.REEL_STYLE || 'C:\\Users\\Perry\\ollama-proxy\\reel-style.json',
     siteDir: env.REEL_SITE || null,
+    // fan DMs are off (Perry, 2026-12-04: "scrap the dms"); REEL_DMS=1 turns them back on
+    dms: env.REEL_DMS === '1',
     // the reel checkout this engine runs from (server/lib/ -> repo root)
     repoDir: path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..'),
   };
