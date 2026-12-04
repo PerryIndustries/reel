@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { tempEnv, removeTempDir } from './helpers.js';
 import { loadConfig } from '../lib/config.js';
 import { openDb, ensureColumn } from '../lib/db.js';
-import { weight, newStream, page, PAGE_SIZE, isNew, isFav, likedBoost } from '../lib/feed.js';
+import { weight, newStream, page, PAGE_SIZE, isNew, isFav, likedBoost, allWeight, ALL_UNSEEN } from '../lib/feed.js';
 
 const H = 3600_000;
 const D = 24 * H;
@@ -827,4 +827,39 @@ test('a profile grid still shows a thumbed-down post', (t) => {
   addFile(ctx, 'x0', 'a0', { down: 2 });
   addFile(ctx, 'x1', 'a0');
   assert.deepEqual(drain(ctx, 'acct:a0').map(firstKey).sort(), ['x0', 'x1']);
+});
+
+// ---- All is the generic feed: hearts do not count, never-seen files lead -------------------------------------
+// fails if All weighs hearts (weight() instead of allWeight) or gives favorites the head start Reels/Explore have
+test('all: hearted files get no head start, so the first page is mostly what Liked never shows', (t) => {
+  const ctx = makeCtx(t, 81);
+  for (let a = 0; a < 6; a++) {
+    addAcct(ctx, `a${a}`);
+    for (let i = 0; i < 4; i++) addFile(ctx, `fav${a}_${i}`, `a${a}`, { up: 6 });
+    for (let i = 0; i < 4; i++) addFile(ctx, `plain${a}_${i}`, `a${a}`);
+  }
+  const rate = hitRates(ctx, 'all', 60, PAGE_SIZE);
+  // 24 hearted and 24 plain files, all seen 4 days ago: about half and half
+  assert.ok(rate('fav') < 5.5 && rate('plain') > 2.5, `fav ${rate('fav')} plain ${rate('plain')} per page`);
+  const liked = hitRates(ctx, 'home', 20, PAGE_SIZE);
+  assert.equal(liked('plain'), 0, 'Liked still shows only hearted files');
+});
+
+// fails if never-seen files get no lift in All (ALL_UNSEEN dropped)
+test('all: files he has never seen come up ahead of ones he has', (t) => {
+  const ctx = makeCtx(t, 82);
+  for (let a = 0; a < 6; a++) {
+    addAcct(ctx, `a${a}`);
+    for (let i = 0; i < 6; i++) addFile(ctx, `seen${a}_${i}`, `a${a}`);
+    addFile(ctx, `unseen${a}`, `a${a}`, { seenAt: null, addedAt: T - 60 * D });
+  }
+  const rate = hitRates(ctx, 'all', 60, PAGE_SIZE);
+  // 6 never-seen of 42 files: a flat draw would put ~1.1 in a page of 8
+  assert.ok(rate('unseen') > 2, `never seen per page ${rate('unseen')}`);
+});
+
+test('allWeight: never seen is ALL_UNSEEN, just seen is near 0, hearts change nothing', () => {
+  assert.equal(allWeight({ seen_at: null, up: 9 }, T), ALL_UNSEEN);
+  assert.ok(allWeight({ seen_at: T - 60_000 }, T) < 0.01);
+  assert.equal(allWeight({ seen_at: T - D, up: 0 }, T), allWeight({ seen_at: T - D, up: 9, liked_at: T - H }, T));
 });

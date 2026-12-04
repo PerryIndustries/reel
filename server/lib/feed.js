@@ -53,6 +53,15 @@ export const likedBoost = (item, now) => (item.liked_at != null && now - item.li
 // Favorites-only Home: seen lately lowers the odds only this far (to SOFT_SEEN x right after), never to the back.
 export const SOFT_SEEN = 0.3;
 
+// All is the generic feed (Perry 2026-12-04: Liked and All felt "like the same stuff"): hearts do not count there,
+// files he has never seen count ALL_UNSEEN x, and favorites get no head start, so it is mostly what Liked never shows.
+export const ALL_UNSEEN = 3;
+export function allWeight(item, now) {
+  if (item.seen_at == null) return ALL_UNSEEN;
+  const age = Math.max(0, now - item.seen_at);
+  return 1 - Math.exp(-age / (3 * DAY));
+}
+
 // novelty x likes x recent heart x thumbs-down, the one weight every draw uses (home, reels, explore).
 // novelty: never seen 1; seen, back toward 1 over 3 days / (1 + likes), but never faster than MIN_RECOVER; `soft`
 // (favorites-only Home) keeps it at SOFT_SEEN or more; a heart in the last LIKED_FRESH days makes it 1.
@@ -237,7 +246,8 @@ function pickOne(ctx, s, now) {
   const sameFolder = (c) => prev == null || c.folder !== prev.folder;
   const both = (c) => kindOk(c) && sameFolder(c);
   const folderOk = s.pool.some(both) ? both : s.pool.some(kindOk) ? kindOk : s.pool.some(sameFolder) ? sameFolder : () => true;
-  const base = (allowed) => s.pool.map((c) => (folderOk(c) && allowed(c) ? Math.max(weight(c.item, now, !!s.favOnly), 1e-9) : 0));
+  const wOf = s.scope === 'all' ? (c) => allWeight(c.item, now) : (c) => weight(c.item, now, !!s.favOnly);
+  const base = (allowed) => s.pool.map((c) => (folderOk(c) && allowed(c) ? Math.max(wOf(c), 1e-9) : 0));
   // among the cards allowed here, new uploads and favorites go first, taking turns while both have one
   let group = null;
   const weights = (allowed) => {
@@ -253,7 +263,7 @@ function pickOne(ctx, s, now) {
     }
     const front = {
       new: w.map((x, i) => (x > 0 && isNew(s.pool[i].item, now) ? x : 0)),
-      fav: w.map((x, i) => (x > 0 && !isNew(s.pool[i].item, now) && isFav(s.pool[i].item, now) ? x : 0)),
+      fav: w.map((x, i) => (x > 0 && s.scope !== 'all' && !isNew(s.pool[i].item, now) && isFav(s.pool[i].item, now) ? x : 0)),
     };
     for (const g of s.lastGroup === 'new' ? ['fav', 'new'] : ['new', 'fav']) {
       if (front[g].some((x) => x > 0)) { group = g; return front[g]; }
