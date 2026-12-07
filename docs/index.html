@@ -1059,6 +1059,7 @@ async function refreshFeed(){
   try {
     // if the PC can't be reached, leave what's on screen alone (the bar says why)
     try { await get("status"); } catch(e){ return; }
+    nudgeDrive();
     FS.home = null; FS.homeAll = null; S.stories = null; forgetStream("home"); forgetStream("all");
     await Promise.all([loadAccounts().catch(() => {}), loadStories().catch(() => {})]);
     await new Promise(r => setTimeout(r, Math.max(0, 600 - (Date.now() - started))));
@@ -2257,8 +2258,18 @@ $("#pcdown").addEventListener("click", async e => {
   b.disabled = false;
 });
 
+/* Ask the PC to look at Drive now (opening the app, coming back to it, pull to refresh), at most once a minute:
+   footage just uploaded starts on its way without waiting for the PC's own 3-minute check. Fire and forget. */
+function nudgeDrive(){
+  const last = LS.get("driveNudge", 0);
+  if (now() - last < 60e3) return;
+  LS.set("driveNudge", now());
+  send("POST", "library/sync").catch(() => {});
+}
+
 /* ================= boot ================= */
 (async function boot(){
+  nudgeDrive();
   try { await loadAccounts(); }
   catch(e){ if (!isDown(e)) { $("#view").innerHTML = `<div class="empty"><h2>Something went wrong</h2><p>${esc(e.message || e)}</p><button class="btn" type="button" data-retry>Try again</button></div>`; } }
   render();
@@ -2268,6 +2279,7 @@ $("#pcdown").addEventListener("click", async e => {
     if (document.visibilityState === "hidden"){ flushSeen(); LS.set("left", now()); }
     else {
       refreshMeta();
+      nudgeDrive();
       const left = LS.get("left", 0);
       if (left && now() - left > 2 * 60e3 && route().name === "home" && !$("#full").innerHTML) refreshFeed();
     }

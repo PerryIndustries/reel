@@ -272,6 +272,9 @@ export function start(ctx) {
   }
   grow(ctx, now);
   dealNew(ctx, now);
+  // a file the derive queue just finished gets its account at once, so the feed can show it now (the 10-minute round
+  // below still catches anything else)
+  if (ctx.hooks) (ctx.hooks.ready ??= []).push((t) => dealNew(ctx, t));
   ctx.ticks.push({
     name: 'accounts',
     everyMs: 10 * 60_000,

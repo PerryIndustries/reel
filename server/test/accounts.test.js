@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { openDb } from '../lib/db.js';
 import {
-  makeOther, makeOwn, otherTarget, grow, dealNew, dealWeights, quietCheck, summary, rng,
+  makeOther, makeOwn, otherTarget, grow, dealNew, dealWeights, quietCheck, summary, rng, start as startAccounts,
 } from '../lib/accounts.js';
 import { startTestEngine, getJson, postJson } from './helpers.js';
 
@@ -217,4 +217,17 @@ test('PUT acct merges fields and settings; PUT settings merges per key and valid
     assert.deepEqual(s1.body, { ...s0, ownShare: 0.5, extraRoots: ['a:b'] });
     assert.equal((await postJson(`${eng.base}/reel/api/settings`, { ownShare: 3 }, 'PUT')).status, 400);
   } finally { await eng.stop(); }
+});
+
+test('a file the derive queue just finished gets its account through the ready hook, not at the next 10-minute round', () => {
+  const u = unit();
+  try {
+    u.ctx.hooks = { gone: [] };
+    startAccounts(u.ctx);
+    assert.equal(u.ctx.hooks.ready.length, 1);
+    addItems(u.db, 1, { prefix: 'fresh' });
+    assert.equal(u.db.prepare("SELECT acct FROM items WHERE key = 'fresh0'").get().acct, null);
+    u.ctx.hooks.ready[0](Date.now());
+    assert.ok(u.db.prepare("SELECT acct FROM items WHERE key = 'fresh0'").get().acct);
+  } finally { u.done(); }
 });

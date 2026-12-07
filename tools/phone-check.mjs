@@ -203,6 +203,23 @@ try {
     if (r.srcs) throw new Error(`${r.srcs} elements point at a blob:`);
   });
 
+  await check('Opening the app asks the PC to look at Drive now; coming back within a minute does not ask again, later it does', async () => {
+    const nudges = () => posts.filter((p) => p.method === 'POST' && p.url.endsWith('/api/library/sync')).length;
+    await waitFor(() => nudges() === 1, 4000, 'POST library/sync on open');
+    const comeBack = () => page.evaluate(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await comeBack();
+    await sleep(500);
+    if (nudges() !== 1) throw new Error(`${nudges()} asks within a minute`);
+    await page.evaluate(() => localStorage.setItem('reel2-driveNudge', JSON.stringify(Date.now() - 61e3)));
+    await comeBack();
+    await waitFor(() => nudges() === 2, 4000, 'a second ask a minute later');
+    await page.evaluate(() => { delete document.visibilityState; });
+    return `${nudges()} asks`;
+  });
+
   await page.evaluate(() => window.scrollTo(0, 0));
   await sleep(400);
 

@@ -8,7 +8,7 @@ import { tempEnv, removeTempDir } from './helpers.js';
 import { loadConfig } from '../lib/config.js';
 import { makeLog } from '../lib/log.js';
 import { openDb } from '../lib/db.js';
-import { deriveOne, pickNext, derivedPaths, slug, CLIP, photoArgs, zoomFile, ZOOM_PX, OPENING, backfillOpenings } from '../lib/derive.js';
+import { deriveOne, pickNext, derivedPaths, slug, CLIP, photoArgs, zoomFile, ZOOM_PX, OPENING, backfillOpenings, copyable, COPY } from '../lib/derive.js';
 
 const haveFfmpeg = spawnSync('ffmpeg', ['-version'], { windowsHide: true }).status === 0
   && spawnSync('ffprobe', ['-version'], { windowsHide: true }).status === 0;
@@ -45,6 +45,15 @@ before(() => {
     '-c:v', 'libx264', '-pix_fmt', 'yuv444p', '-preset', 'ultrafast', path.join(fixDir, 'portrait.mp4')]);
   ff(['-f', 'lavfi', '-i', 'testsrc=size=3600x2700:rate=1', '-frames:v', '1', path.join(fixDir, 'big.jpg')]);
   fs.writeFileSync(path.join(fixDir, 'corrupt.jpg'), Buffer.from('this is not an image at all'));
+  // phone-ready: H.264 4:2:0 720p at a normal bitrate, like the footage on the Drive
+  ff(['-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=25:duration=10', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=10',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'ultrafast', '-b:v', '1M', '-maxrate', '1.5M', '-bufsize', '2M',
+    '-c:a', 'aac', '-shortest', path.join(fixDir, 'ready.mp4')]);
+  // phone-ready already, but shown turned a quarter: its picture must be re-encoded
+  ff(['-display_rotation', '90', '-i', path.join(fixDir, 'ready.mp4'), '-c', 'copy', path.join(fixDir, 'rotated.mp4')]);
+  // phone-ready apart from its bitrate
+  ff(['-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=25:duration=4', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'ultrafast',
+    '-b:v', '12M', '-minrate', '12M', '-maxrate', '12M', '-bufsize', '2M', '-x264-params', 'nal-hrd=cbr', path.join(fixDir, 'heavy.mp4')]);
 });
 
 after(() => { if (fixDir) fs.rmSync(fixDir, { recursive: true, force: true }); });
@@ -316,4 +325,78 @@ test('backfill: old videos get their opening a few at a time, newest first; shor
   fs.rmSync(derivedPaths(ctx, 'old').video);
   assert.deepEqual(await backfillOpenings(ctx, 5), { tried: 1, made: 0 });
   assert.equal(row(ctx, 'old').opening, 0);
+});
+
+// md5 of a file's video packets: equal only when the picture was kept as it is, not re-encoded
+function pictureHash(file) {
+  const r = spawnSync('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', file, '-map', '0:v:0', '-c', 'copy', '-f', 'md5', '-'], { windowsHide: true });
+  assert.equal(r.status, 0, String(r.stderr));
+  return r.stdout.toString().trim();
+}
+
+test('a phone-ready video keeps its picture (repackaged, not re-encoded), still faststart with AAC sound and an opening', opts, async (t) => {
+  const ctx = makeCtx(t);
+  assert.equal(await copyable(ctx, path.join(fixDir, 'ready.mp4')), true);
+  assert.equal(await deriveOne(ctx, addItem(ctx, 'ready', 'ready.mp4', 'video'), NOW), 'ok');
+  const p = derivedPaths(ctx, 'ready');
+  assert.equal(pictureHash(p.video), pictureHash(path.join(fixDir, 'ready.mp4')), 'picture kept bit for bit');
+  assert.equal(ctx.state.derive.kept, 1);
+  const atoms = topLevelAtoms(p.video);
+  assert.ok(atoms.indexOf('moov') < atoms.indexOf('mdat'), `faststart: ${atoms.join(',')}`);
+  assert.equal(videoFacts(p.video).audio.codec_name, 'aac');
+  const r = row(ctx, 'ready');
+  assert.deepEqual([r.derived, r.w, r.h, r.opening], [1, 1280, 720, 1]);
+  assert.ok(fs.existsSync(p.open) && fs.existsSync(p.poster) && fs.existsSync(p.thumb));
+});
+
+test('videos that are not phone-ready are re-encoded: rotated, too big, 4:4:4, too high a bitrate', opts, async (t) => {
+  const ctx = makeCtx(t);
+  for (const f of ['rotated.mp4', 'odd.mp4', 'portrait.mp4', 'heavy.mp4']) {
+    assert.equal(await copyable(ctx, path.join(fixDir, f)), false, f);
+  }
+  assert.ok(COPY.maxKbps * 1000 < 12e6);
+  assert.equal(await deriveOne(ctx, addItem(ctx, 'rot', 'rotated.mp4', 'video'), NOW), 'ok');
+  assert.notEqual(pictureHash(derivedPaths(ctx, 'rot').video), pictureHash(path.join(fixDir, 'rotated.mp4')));
+  assert.equal(ctx.state.derive.kept ?? 0, 0);
+});
+
+test('a clip of a phone-ready video starts on the keyframe at or before its window and keeps its length', opts, async (t) => {
+  const ctx = makeCtx(t);
+  const item = addItem(ctx, 'lk', 'long.mp4', 'video'); // keyframe every 10 s
+  assert.equal(await deriveOne(ctx, item, NOW), 'split');
+  const clips = ctx.db.prepare('SELECT * FROM items WHERE parent = ? ORDER BY clip_start').all('lk');
+  ctx.db.prepare('UPDATE items SET clip_start = ? WHERE key = ?').run(47.3, clips[0].key);
+  assert.equal(await deriveOne(ctx, { key: clips[0].key }, NOW), 'ok');
+  const c = row(ctx, clips[0].key);
+  assert.equal(c.clip_start, 40, 'moved back to the keyframe at 40 s');
+  assert.equal(ctx.state.derive.kept, 1);
+  const out = derivedPaths(ctx, c.key).video;
+  assert.ok(Math.abs(Number(probe(out, 'format=duration').format.duration) - c.clip_dur) < 1.5);
+  const first = probe(out, 'frame=key_frame,pts_time').frames?.[0] ?? JSON.parse(spawnSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0',
+    '-read_intervals', '%+#1', '-show_entries', 'frame=key_frame,pts_time', '-of', 'json', out]).stdout.toString()).frames[0];
+  assert.equal(first.key_frame, 1, 'the clip opens on a keyframe');
+  assert.ok(Number(first.pts_time) < 0.05, `first picture at ${first.pts_time}`);
+});
+
+test('clips keep their video\'s place in line: same added_at, and picked before the rest of that batch', opts, async (t) => {
+  const ctx = makeCtx(t);
+  addItem(ctx, 'ab-later', 'photo.jpg', 'photo', NOW); // sorts before the clips by key
+  addItem(ctx, 'aa-older', 'photo.jpg', 'photo', NOW - 60_000);
+  const long = addItem(ctx, 'mm-long', 'long.mp4', 'video', NOW);
+  assert.equal(await deriveOne(ctx, long, NOW + 600_000), 'split');
+  const clips = ctx.db.prepare('SELECT added_at FROM items WHERE parent = ?').all('mm-long');
+  assert.ok(clips.length >= 1 && clips.every((c) => c.added_at === NOW), 'added_at is the video\'s, not the split time');
+  assert.equal(pickNext(ctx, NOW + 600_000).key, 'aa-older', 'an older batch still goes first');
+  ctx.db.prepare("UPDATE items SET derived = 1 WHERE key = 'aa-older'").run();
+  assert.match(pickNext(ctx, NOW + 600_000).key, /^mm-long#c\d$/, 'then the clips, before ab-later of the same batch');
+});
+
+test('each finished file runs the ready hooks with the time; a failing hook does not fail the derive', opts, async (t) => {
+  const ctx = makeCtx(t);
+  const calls = [];
+  ctx.hooks.ready = [() => { throw new Error('boom'); }, (now) => calls.push(now)];
+  assert.equal(await deriveOne(ctx, addItem(ctx, 'h1', 'photo.jpg', 'photo'), NOW), 'ok');
+  assert.equal(await deriveOne(ctx, addItem(ctx, 'h2', 'short.mp4', 'video'), NOW + 1), 'ok');
+  assert.equal(await deriveOne(ctx, addItem(ctx, 'h3', 'corrupt.jpg', 'photo'), NOW + 2), 'err');
+  assert.deepEqual(calls, [NOW, NOW + 1]);
 });

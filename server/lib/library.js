@@ -10,7 +10,8 @@ const VIDEO = new Set(['mp4', 'mov', 'm4v', 'webm']);
 const EXTS = [...PHOTO, ...VIDEO];
 const INCLUDE = `*.{${[...EXTS, ...EXTS.map((x) => x.toUpperCase())].join(',')}}`;
 const DAY = 86400_000;
-const SYNC_EVERY = 15 * 60_000;
+// Drive is looked at every 3 minutes (a listing takes ~35 s); the download only runs when something changed.
+export const SYNC_EVERY = 3 * 60_000;
 const FIRST_RUN = 30_000;
 const LS_TIMEOUT = 10 * 60_000;
 const SYNC_TIMEOUT = 6 * 3600_000;
@@ -148,6 +149,14 @@ async function fetchDups(ctx, argv, dups) {
   return failures ? `${failures} same-named file(s) not fetched: ${firstErr}` : '';
 }
 
+// true when f's mirror file exists with the size the Drive listed
+function onDisk(ctx, f) {
+  try {
+    const st = fs.statSync(path.join(ctx.cfg.sourceDir, f.rel));
+    return f.size == null || f.size < 0 || st.size === f.size;
+  } catch { return false; }
+}
+
 // One full pass: list every root, upsert, mark gone, clean old derivatives, mirror.
 export async function syncOnce(ctx, now) {
   const result = { listed: 0, added: 0, gone: 0, mirrored: false, msg: '' };
@@ -245,6 +254,15 @@ export async function syncOnce(ctx, now) {
       result.msg = 'disk low';
       ctx.log('warn', 'mirror skipped: disk low');
       setMirror(ctx, now, false, 'disk low');
+      return result;
+    }
+    // Nothing new, nothing gone and every file already on disk at its size: the mirror is up to date, so the full
+    // rclone sync (a second listing of every folder) is skipped.
+    if (result.added === 0 && goneKeys.length === 0 && [...found.values()].every((f) => onDisk(ctx, f))) {
+      result.mirrored = true;
+      result.msg = 'ok';
+      result.upToDate = true;
+      setMirror(ctx, now, true, 'ok');
       return result;
     }
     for (let i = 0; i < rs.length; i++) {

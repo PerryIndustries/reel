@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startTestEngine, getJson, postJson, waitFor } from './helpers.js';
 import { setSetting } from '../lib/db.js';
-import { syncOnce, isMedia, kindOf, itemKey } from '../lib/library.js';
+import { syncOnce, isMedia, kindOf, itemKey, SYNC_EVERY } from '../lib/library.js';
 
 const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures', 'fake-rclone.js');
 const DAY = 86400_000;
@@ -344,5 +344,32 @@ test('remote is the root up to the first colon (curly apostrophe root), passed t
     assert.ok(copyids.every((c) => c[2] === 'fake:'), JSON.stringify(copyids));
     assert.ok(calls.filter((c) => c[0] === 'lsjson').every((c) => c.at(-1) === root));
     assert.ok(calls.filter((c) => c[0] === 'sync').every((c) => c[1] === root));
+  } finally { delete process.env.FAKE_RCLONE_ARGV_LOG; await t.stop(); }
+});
+
+test('Drive is looked at every 3 minutes; the download is skipped when nothing changed and every file is on disk', async () => {
+  assert.equal(SYNC_EVERY, 3 * 60_000);
+  const { t, setList, ctx, src } = await boot();
+  const log = path.join(t.dataDir, 'argv.log');
+  process.env.FAKE_RCLONE_ARGV_LOG = log;
+  const syncs = () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((c) => c[0] === 'sync').length : 0);
+  try {
+    fs.writeFileSync(path.join(src, 'a.jpg'), '0123456789');
+    setList([e('a.jpg', 'aa')]);
+    assert.equal((await syncOnce(ctx, 1000)).mirrored, true);
+    assert.equal(syncs(), 1, 'a new file is downloaded');
+    const r2 = await syncOnce(ctx, 2000);
+    assert.equal(syncs(), 1, 'nothing changed: no second download');
+    assert.deepEqual([r2.mirrored, r2.upToDate, ctx.state.mirror.ok, ctx.state.mirror.at], [true, true, true, 2000]);
+    fs.writeFileSync(path.join(ctx.cfg.sourceDir, '0', 'a.jpg'), 'half');
+    await syncOnce(ctx, 3000);
+    assert.equal(syncs(), 2, 'a file of the wrong size is fetched again');
+    fs.writeFileSync(path.join(src, 'b.jpg'), '0123456789');
+    setList([e('a.jpg', 'aa'), e('b.jpg', 'bb')]);
+    await syncOnce(ctx, 4000);
+    assert.equal(syncs(), 3, 'a new file is downloaded');
+    setList([e('b.jpg', 'bb')]);
+    await syncOnce(ctx, 5000);
+    assert.equal(syncs(), 4, 'a removed file runs the sync, which deletes the local copy');
   } finally { delete process.env.FAKE_RCLONE_ARGV_LOG; await t.stop(); }
 });

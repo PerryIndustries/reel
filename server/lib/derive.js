@@ -109,7 +109,7 @@ export function pickNext(ctx, now) {
   ensureCols(ctx);
   const rows = ctx.db.prepare(
     `SELECT * FROM items WHERE derived = 0 AND gone = 0 AND (err IS NULL OR err_at < ?)
-     ORDER BY added_at ASC, key ASC`,
+     ORDER BY added_at ASC, parent IS NULL ASC, key ASC`,
   ).all(now - DAY);
   for (const row of rows) {
     const src = sourceFile(ctx, row);
@@ -229,21 +229,72 @@ async function makeOpening(ctx, video, out) {
 
 const VIDEO_VF = "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2";
 
+// A video that is already what the phone plays (H.264 4:2:0 in an mp4/mov, at most 1280x720 with even sides, not rotated,
+// starting at 0, at most 2 Mbps, about the most the encoder itself writes, so files stay as light on the phone's link)
+// keeps its picture as it is: it is only repackaged (faststart, sound made AAC). ~1.7 s instead of ~9 s for a 2.5 min
+// video, and the graphics card stays free. Keyframe spacing matches the encoder's (~8 s), so the phone plays both alike.
+// Anything else is re-encoded as before.
+export const COPY = Object.freeze({ maxW: 1280, maxH: 720, maxKbps: 2000, profiles: ['High', 'Main', 'Constrained Baseline'] });
+
+// -> true when src's picture can be kept as it is (see COPY).
+export async function copyable(ctx, src) {
+  const r = await ffprobe(ctx, ['-select_streams', 'v:0', '-show_entries',
+    'stream=codec_name,profile,pix_fmt,width,height,bit_rate:stream_tags=rotate:stream_side_data=rotation:format=format_name,bit_rate,start_time',
+    '-of', 'json', src]);
+  if (r.code !== 0) return false;
+  let j;
+  try { j = JSON.parse(r.stdout); } catch { return false; }
+  const s = j.streams?.[0];
+  const f = j.format || {};
+  if (!s || s.codec_name !== 'h264' || s.pix_fmt !== 'yuv420p' || !COPY.profiles.includes(s.profile)) return false;
+  if (!(s.width <= COPY.maxW && s.height <= COPY.maxH) || s.width % 2 || s.height % 2) return false;
+  if (!/(^|,)(mov|mp4)(,|$)/.test(String(f.format_name || ''))) return false;
+  if (Math.abs(Number(f.start_time) || 0) > 0.05) return false;
+  const rot = [s.tags?.rotate, ...(s.side_data_list || []).map((d) => d.rotation)].filter((x) => x != null);
+  if (rot.some((x) => Number(x) % 360 !== 0)) return false;
+  const bps = Number(s.bit_rate) || Number(f.bit_rate);
+  return Number.isFinite(bps) && bps > 0 && bps <= COPY.maxKbps * 1000;
+}
+
+// The last keyframe at or before t (seconds), or null. A clip whose picture is kept must start on one, or it would
+// start with a stretch of pictures the phone cannot show.
+export async function keyframeAtOrBefore(ctx, src, t) {
+  const from = Math.max(0, t - 20);
+  const r = await ffprobe(ctx, ['-read_intervals', `${from}%${t + 0.05}`, '-select_streams', 'v:0', '-skip_frame', 'nokey',
+    '-show_entries', 'frame=pts_time', '-of', 'csv=p=0', src]);
+  if (r.code !== 0) return null;
+  const ks = r.stdout.split(/\r?\n/).map((x) => parseFloat(x)).filter((x) => Number.isFinite(x) && x <= t + 0.05);
+  return ks.length ? Math.max(0, Math.max(...ks)) : null;
+}
+
 async function deriveVideo(ctx, item, src, dir) {
   const tmp = freshTmp(dir);
   try {
     const video = path.join(tmp, 'video.mp4');
     const poster = path.join(tmp, 'poster.jpg');
     const thumb = path.join(tmp, 'thumb.jpg');
-    const cut = item.parent && item.clip_dur
-      ? ['-ss', String(item.clip_start ?? 0), '-t', String(item.clip_dur)] : [];
-    // The graphics card encodes first (much faster); the CPU is the fallback when NVENC is missing or fails.
-    const enc = (v) => ffmpeg(ctx, [
-      ...cut, '-i', src, '-map', '0:v:0', '-map', '0:a:0?', ...v, '-pix_fmt', 'yuv420p', '-vf', VIDEO_VF,
+    const isClip = !!(item.parent && item.clip_dur);
+    const cutAt = (start) => (isClip ? ['-ss', String(start), '-t', String(item.clip_dur)] : []);
+    const enc = (cut, v) => ffmpeg(ctx, [
+      ...cut, '-i', src, '-map', '0:v:0', '-map', '0:a:0?', ...v,
       '-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-movflags', '+faststart', '-threads', '2', '-y', video,
     ]);
-    let r = await enc(['-c:v', 'h264_nvenc', '-preset', 'p5', '-profile:v', 'high', '-rc', 'vbr', '-cq', '26', '-b:v', '0']);
-    if (r.code !== 0) r = await enc(['-c:v', 'libx264', '-profile:v', 'high', '-crf', '24']);
+    let r = { code: -1, stderr: '' };
+    let kept = false;
+    let clipStart = item.clip_start ?? 0;
+    if (await copyable(ctx, src)) {
+      // a clip moves back to the keyframe before its start (a few seconds at most) and keeps its length
+      const k = isClip ? await keyframeAtOrBefore(ctx, src, clipStart) : 0;
+      if (k != null) {
+        r = await enc(cutAt(k), ['-c:v', 'copy']);
+        kept = r.code === 0;
+        if (kept) clipStart = k;
+      }
+    }
+    // Otherwise the graphics card encodes (much faster); the CPU is the fallback when NVENC is missing or fails.
+    const reenc = ['-pix_fmt', 'yuv420p', '-vf', VIDEO_VF];
+    if (!kept) r = await enc(cutAt(clipStart), ['-c:v', 'h264_nvenc', '-preset', 'p5', '-profile:v', 'high', '-rc', 'vbr', '-cq', '26', '-b:v', '0', ...reenc]);
+    if (!kept && r.code !== 0) r = await enc(cutAt(clipStart), ['-c:v', 'libx264', '-profile:v', 'high', '-crf', '24', ...reenc]);
     if (r.code !== 0) throw new Error(firstLine(r));
     const d = await probeDims(ctx, video);
     const at = d.dur != null && d.dur > 1.5 ? '1' : '0';
@@ -254,8 +305,10 @@ async function deriveVideo(ctx, item, src, dir) {
     // an opening that fails is not a failed video: the phone just plays the full file as before
     const opening = d.dur != null && d.dur >= OPENING.minDur && await makeOpening(ctx, video, path.join(tmp, 'open.mp4')) ? 1 : 0;
     publish(tmp, dir);
-    ctx.db.prepare('UPDATE items SET derived = 1, err = NULL, err_at = NULL, w = ?, h = ?, dur = ?, kind = ?, opening = ? WHERE key = ?')
-      .run(d.w, d.h, d.dur, 'video', opening, item.key);
+    ctx.db.prepare(`UPDATE items SET derived = 1, err = NULL, err_at = NULL, w = ?, h = ?, dur = ?, kind = ?, opening = ?,
+      clip_start = CASE WHEN parent IS NULL THEN clip_start ELSE ? END WHERE key = ?`)
+      .run(d.w, d.h, d.dur, 'video', opening, clipStart, item.key);
+    return { kept };
   } catch (e) {
     fs.rmSync(tmp, { recursive: true, force: true });
     throw e;
@@ -285,7 +338,9 @@ function splitVideo(ctx, item, dur, now) {
   );
   ctx.db.exec('BEGIN');
   try {
-    windows.forEach((w, i) => ins.run(`${item.key}#c${i + 1}`, item.path, item.folder ?? null, item.key, now, w.start, w.len));
+    // clips keep their video's place in line (and its "new" age), not the back of the queue
+    const addedAt = item.added_at ?? now;
+    windows.forEach((w, i) => ins.run(`${item.key}#c${i + 1}`, item.path, item.folder ?? null, item.key, addedAt, w.start, w.len));
     ctx.db.prepare("UPDATE items SET derived = 1, err = 'split', err_at = NULL, dur = ? WHERE key = ?").run(dur, item.key);
     ctx.db.exec('COMMIT');
   } catch (e) {
@@ -305,6 +360,7 @@ export async function deriveOne(ctx, item, now) {
     if (kindOf(item) === 'photo') {
       await derivePhoto(ctx, item, src, dir);
       markOk(ctx, now);
+      ready(ctx, now);
       return 'ok';
     }
     if (!item.parent) {
@@ -317,8 +373,10 @@ export async function deriveOne(ctx, item, now) {
         return 'split';
       }
     }
-    await deriveVideo(ctx, item, src, dir);
+    const { kept } = await deriveVideo(ctx, item, src, dir);
     markOk(ctx, now);
+    ctx.state.derive.kept = (ctx.state.derive.kept ?? 0) + (kept ? 1 : 0);
+    ready(ctx, now);
     return 'ok';
   } catch (e) {
     const msg = String(e.message || e).slice(0, 500);
@@ -353,7 +411,15 @@ export async function backfillOpenings(ctx, limit = OPENING.perTick) {
 }
 
 function markOk(ctx, now) {
-  ctx.state.derive = { lastErr: null, lastErrAt: ctx.state.derive?.lastErrAt ?? null, lastOkAt: now };
+  ctx.state.derive = { lastErr: null, lastErrAt: ctx.state.derive?.lastErrAt ?? null, lastOkAt: now, kept: ctx.state.derive?.kept };
+}
+
+// A file just became postable: ctx.hooks.ready functions run (accounts gives it an account at once, so the feed can show
+// it now rather than at the next 10-minute round). A failing hook never fails the derive.
+function ready(ctx, now) {
+  for (const fn of ctx.hooks?.ready ?? []) {
+    try { fn(now); } catch (e) { ctx.log('error', `ready hook failed: ${e.message}`, { stack: e.stack }); }
+  }
 }
 
 async function tick(ctx) {
