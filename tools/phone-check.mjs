@@ -69,7 +69,7 @@ const stopEngine = async () => { if (engineUp) { engineUp = false; await engine.
 
 let browser;
 let exitCode = 1;
-const overall = setTimeout(() => { console.error('phone-check: overall timeout'); process.exit(1); }, 170_000);
+const overall = setTimeout(() => { console.error('phone-check: overall timeout'); process.exit(1); }, 200_000);
 try {
   browser = await chromium.launch({ executablePath: findChrome(), headless: true, args: ['--autoplay-policy=no-user-gesture-required'] });
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
@@ -589,6 +589,66 @@ try {
       await page.evaluate(() => { if (RV){ RV.lock2x = false; reelRate(); } const b = document.querySelector('#rv [data-closefull]'); if (b) b.click(); }).catch(() => {});
     }
     return `ring while stalled at 2x, ${seeks} nudge at 1x, then moved ${moved.toFixed(1)}s in 2.5s`;
+  });
+
+  // ---- a frozen picture (iPhone after 2x): the clock runs, no frame is shown; the reel is nudged and the PC told --------
+  await check('A reel whose picture freezes while its clock runs is nudged, and the PC hears "frozen" then "recovered"', async () => {
+    const plain = allReels.filter((x) => !x.open);
+    const it = plain[0];
+    await page.goto(base + '#/settings');
+    await page.evaluate((k) => { VPOS.clear(k); VPOS.flush(); }, it.item);
+    const diags = () => posts.filter((p) => p.url.endsWith('/api/diag')).map((p) => JSON.parse(p.body));
+    const before = diags().length;
+    try {
+      await page.goto(base + `#/reels/${it.id}`);
+      await page.waitForFunction(() => { const v = document.querySelector('#rv video[data-pool][data-want="1"]'); return v && v.currentTime > 0.5 && !v.paused && v._fw; }, null, { timeout: 15000 });
+      if (diags().length !== before) throw new Error(`a reel playing normally was reported: ${JSON.stringify(diags().slice(before))}`);
+      // frames stop being shown (the frame counter's chain ends) while the video plays on
+      await page.evaluate(() => { const v = document.querySelector('#rv video[data-pool][data-want="1"]'); window.__fseeks = 0; v.addEventListener('seeking', () => window.__fseeks++); v.requestVideoFrameCallback = () => 0; });
+      await waitFor(() => diags().slice(before).some((d) => d.kind === 'frozen'), 6000, 'a "frozen" report');
+      const seeks = await page.evaluate(() => window.__fseeks);
+      if (!seeks) throw new Error('the frozen reel was not nudged');
+      // frames come back: the next one shown reports "recovered"
+      await page.evaluate(() => { const v = document.querySelector('#rv video[data-pool][data-want="1"]'); delete v.requestVideoFrameCallback; v._fw = false; });
+      await waitFor(() => diags().slice(before).some((d) => d.kind === 'recovered'), 6000, 'a "recovered" report');
+      const f = diags().slice(before).find((d) => d.kind === 'frozen');
+      if (f.item !== it.item || !(f.behind >= 1)) throw new Error(`report: ${JSON.stringify(f)}`);
+      return `frozen ${f.behind}s behind -> ${seeks} nudge -> recovered`;
+    } finally {
+      await page.evaluate(() => { const b = document.querySelector('#rv [data-closefull]'); if (b) b.click(); }).catch(() => {});
+    }
+  });
+
+  // ---- a video tapped on Home: the reels after it are Home's own (Liked or All), not the Reels tab's -------------------
+  await check('A video opened from Home continues with Home\'s picks: Liked asks from=home, All from=all, the Reels tab neither', async () => {
+    const reelGets = [];
+    const onReq = (r) => { const u = new URL(r.url()); if (r.method() === 'GET' && u.pathname.endsWith('/api/reels')) reelGets.push(u.searchParams.get('from')); };
+    page.on('request', onReq);
+    const openFrom = async (hash, tab) => {
+      await page.goto(base + hash);
+      if (tab) await page.evaluate((x) => LS.set('homeTab', x), tab);
+      await page.waitForTimeout(300);
+      reelGets.length = 0;
+      await page.evaluate((id) => openReelsFor(id), seeded.reelsPost);
+      await page.waitForSelector('#rv', { timeout: 6000, state: 'attached' });
+      // Home's streams start empty, so the viewer asks for more at once; the Reels tab's may be paged to its end already
+      if (tab) await waitFor(() => reelGets.length > 0, 6000, `the viewer to load more reels from ${hash} ${tab}`);
+      await sleep(300);
+      const st = await page.evaluate(() => (RV.st === FS.reels ? 'reels' : RV.st.from));
+      const got = [...reelGets];
+      await page.evaluate(() => document.querySelector('#rv [data-closefull]').click());
+      return { got, st };
+    };
+    try {
+      const liked = await openFrom('#/', 'fav');
+      const all = await openFrom('#/', 'all');
+      await page.evaluate(() => LS.set('homeTab', 'fav'));
+      const reels = await openFrom('#/explore');
+      if (liked.st !== 'home' || !liked.got.every((x) => x === 'home')) throw new Error(`from Liked: ${JSON.stringify(liked)}`);
+      if (all.st !== 'all' || !all.got.every((x) => x === 'all')) throw new Error(`from All: ${JSON.stringify(all)}`);
+      if (reels.st !== 'reels' || !reels.got.every((x) => x === null)) throw new Error(`from Explore: ${JSON.stringify(reels)}`);
+      return `Liked -> from=home, All -> from=all, Explore -> Reels stream`;
+    } finally { page.off('request', onReq); }
   });
 
   // ---- the feed plays one video at a time, and the one playing holds on until it is mostly gone ------------------

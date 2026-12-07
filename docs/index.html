@@ -745,7 +745,13 @@ const OPEN = {
 // the stand-in follows its video: pause, play, 2x; a seek that isn't the hand-over (the scrub bar) lets it go
 document.addEventListener("pause", e => { const v = e.target; if (OPEN.on.has(v) && v._ovAt == null) v._ov.pause(); }, true);
 document.addEventListener("play", e => { const v = e.target; if (OPEN.on.has(v) && !v._ov.ended) v._ov.play().catch(() => {}); }, true);
-document.addEventListener("ratechange", e => { const v = e.target; if (OPEN.on.has(v)) v._ov.playbackRate = v.playbackRate; }, true);
+// 2x reaches the opening too. iPhone can leave a picture frozen after a rate change (the sound and the clock run on), so
+// there the opening also gets a seek in place, like the reel itself (reelRate).
+document.addEventListener("ratechange", e => {
+  const v = e.target; if (!OPEN.on.has(v)) return;
+  const o = v._ov, was = o.playbackRate; o.playbackRate = v.playbackRate;
+  if (IOS && was !== o.playbackRate && !o.paused && o.currentTime > 0){ try { o.currentTime = o.currentTime; } catch(_){} }
+}, true);
 document.addEventListener("seeking", e => { const v = e.target; if (!OPEN.on.has(v)) return; if (v._ovSeek) v._ovSeek = false; else OPEN.drop(v); }, true);
 // nothing gives a stand-in sound, or the video under one before the hand-over
 document.addEventListener("volumechange", e => { const v = e.target; if (v instanceof HTMLVideoElement && !v.muted && (v._of || OPEN.on.has(v))) v.muted = true; }, true);
@@ -1060,7 +1066,7 @@ async function refreshFeed(){
     // if the PC can't be reached, leave what's on screen alone (the bar says why)
     try { await get("status"); } catch(e){ return; }
     nudgeDrive();
-    FS.home = null; FS.homeAll = null; S.stories = null; forgetStream("home"); forgetStream("all");
+    FS.home = null; FS.homeAll = null; FS.reels_home = null; FS.reels_all = null; S.stories = null; forgetStream("home"); forgetStream("all");
     await Promise.all([loadAccounts().catch(() => {}), loadStories().catch(() => {})]);
     await new Promise(r => setTimeout(r, Math.max(0, 600 - (Date.now() - started))));
     if (route().name === "home") render();
@@ -1471,10 +1477,16 @@ async function vReelsTab(v, r, stale){
 }
 // A feed card whose video went into the viewer gets it back (VM loads the stand-in, which takes the warm copy).
 function unparkFeed(){ document.querySelectorAll("#view video[data-psrc]").forEach(x => { x.dataset.vsrc = x.dataset.psrc; delete x.dataset.psrc; }); }
+// A video tapped on Home continues with Home's own picks, Liked or All, videos only (the engine's from=home|all);
+// anywhere else the viewer continues with the Reels tab's stream.
+const homeReelState = from => (FS["reels_" + from] ||= { cards: [], stream: null, cursor: undefined, from });
 async function openReelsFor(id){
+  const from = route().name === "home" ? (homeTab() === "all" ? "all" : "home") : null;
   let first = null;
   try { first = await getPost(id); } catch(e){ unparkFeed(); VM.sync(); return; }
-  const st = reelState();
+  const st = from ? homeReelState(from) : reelState();
+  // from Home the stream picks up where the last viewer left it (no repeats); the Reels tab replays its own grid order
+  if (from) st.cards = [];
   const list = [first, ...st.cards.filter(c => c.id !== id)];
   openReels(list, 0, st);
 }
@@ -1550,7 +1562,7 @@ async function loadMoreReels(addSecs){
   const st = RV && RV.st; if (!st || st.cursor === null) return;
   RV.loading = true;
   try {
-    const p = await get("reels" + q({ stream: st.stream, cursor: st.cursor }));
+    const p = await get("reels" + q({ stream: st.stream, cursor: st.cursor, from: st.from }));
     st.stream = p.stream || st.stream; st.cursor = p.cursor;
     const have = new Set(RV.cards.map(c => c.id)), add = p.cards.filter(c => c.media.length && !have.has(c.id));
     for (const c of add) if (!st.cards.some(x => x.id === c.id)) st.cards.push(c);
@@ -1645,6 +1657,37 @@ function tapPause(e){
   if (sec.classList.toggle("paused")){ vd.dataset.want = "0"; vd.pause(); }
   else { vd.dataset.want = "1"; playVid(vd); }
 }
+// A frozen picture: the reel (or its opening, while that is the one showing) plays, its clock runs on, but no new frame
+// has been shown for a second of video. iPhone does this after a speed change (Perry 2026-12-07: "Frozen video" on 2x).
+// Frames shown are counted with requestVideoFrameCallback; a frozen one gets a seek in place (at most every 2 s), and
+// the PC is told (POST diag, engine log) so a freeze on the phone can be seen, with whether the nudge brought it back.
+const FROZEN = {
+  watch(el){
+    if (el._fw || !el.requestVideoFrameCallback) return;
+    el._fw = true; el._fm = el.currentTime;
+    const cb = (_, meta) => { el._fm = meta.mediaTime; el._fn = (el._fn || 0) + 1; if (el._fz && performance.now() - el._fz.at < 4000){ FROZEN.report(el, "recovered", el._fz); el._fz = null; } el.requestVideoFrameCallback(cb); };
+    el.requestVideoFrameCallback(cb);
+    el.addEventListener("seeking", () => { el._fm = el.currentTime; });
+  },
+  shown(v){ return OPEN.on.has(v) && v._ov && v._ov.classList.contains("on") ? v._ov : v; },
+  check(v){
+    if (document.hidden) return;
+    const el = FROZEN.shown(v);
+    FROZEN.watch(el);
+    if (!el._fw || el.paused || el.readyState < 3 || el.seeking) return;
+    const behind = el.currentTime - (el._fm ?? el.currentTime);
+    if (behind < 1 || performance.now() - (el._fnudge || 0) < 2000) return;
+    el._fnudge = performance.now();
+    const info = { at: performance.now(), behind: +behind.toFixed(2), t: +el.currentTime.toFixed(2), rate: el.playbackRate, rs: el.readyState, ov: el !== v, frames: el._fn || 0 };
+    el._fz = info;
+    FROZEN.report(el, "frozen", info);
+    try { el.currentTime = el.currentTime; } catch(_){}
+  },
+  report(el, kind, info){
+    const v = el.classList.contains("ov") ? el.parentElement && el.parentElement.querySelector("video:not(.ov)") : el;
+    send("POST", "diag", { kind, item: (v && v.dataset.item) || "", ios: IOS, ...info, at: undefined, ms: Math.round(performance.now() - info.at) }).catch(() => {});
+  },
+};
 function wireScrub(sec){
   const sc = sec.querySelector(".scrub"); if (!sc) return;
   const bar = sc.querySelector(".bar"), fillEl = sc.querySelector(".fill"), knob = sc.querySelector(".knob");
@@ -1657,6 +1700,7 @@ function wireScrub(sec){
     const stuck = !!(v && v.dataset.want === "1" && v.getAttribute("src") && !v.paused && v.readyState < 3 && !OPEN.on.has(v));
     v && (v._stuckAt = stuck ? (v._stuckAt || performance.now()) : 0);
     sec.classList.toggle("wait", stuck && performance.now() - v._stuckAt > 500);
+    if (v && v.dataset.want === "1") FROZEN.check(v);
   }, 250);
   sec._tick = tick;
   const pvBox = sec.querySelector(".pv"), frame = pvBox.querySelector(".frame"), tEl = pvBox.querySelector(".t");

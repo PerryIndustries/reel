@@ -20,6 +20,11 @@ const SPACING = 3; // no same account within the last 3 cards (home / explore)
 const MAX_STREAMS = 200;
 // Home and All both get the video-after-photo rule
 const homeLike = (scope) => scope === 'home' || scope === 'all';
+// A video tapped on Home opens the reels viewer; the reels after it come from 'home-videos' or 'all-videos': Home's
+// own choice (Liked: favorites only; All: the generic draw), videos only, not the Reels tab's stream (Perry
+// 2026-12-07: "the reel feed when I've clicked a video isn't applying the home page stuff").
+const videosOnly = (scope) => scope === 'home-videos' || scope === 'all-videos';
+const baseOf = (scope) => (videosOnly(scope) ? scope.slice(0, -'-videos'.length) : scope);
 const thumbedDown = (item) => Number(item.down) > 0;
 export const DOWN = 0.02; // odds kept per thumbs-down
 // New uploads first: a file added in the last 7 days that has never been seen (and never thumbed down) is dealt
@@ -138,10 +143,10 @@ function candidates(ctx, scope) {
     seenFirst.add(it.key);
     out.push({ id: null, acct: it.acct, folder: it.folder ?? '', status: 'loose', first: it.key, item: kept.has(it.key) ? { ...it, kept: 1 } : it });
   }
-  return out;
+  return videosOnly(scope) ? out.filter((c) => c.item.kind === 'video') : out;
 }
 
-// scope: home | reels | explore | acct:<id>. -> stream id
+// scope: home | all | reels | explore | home-videos | all-videos | acct:<id>. -> stream id
 export function newStream(ctx, scope, now) {
   prune(ctx, now);
   let list = candidates(ctx, scope);
@@ -152,9 +157,10 @@ export function newStream(ctx, scope, now) {
   }
   // Home is favorites only once there are FAV_HOME_MIN of them (fewer: the normal mix, new files and favorites first)
   let favOnly = false;
-  if (scope === 'home') {
-    const favs = list.filter((c) => isFavorited(c.item));
-    if (favs.length >= FAV_HOME_MIN) { list = favs; favOnly = true; }
+  if (baseOf(scope) === 'home') {
+    // home-videos follows Home's own switch (counted over every kind), so Liked's videos are favorites only too
+    const favCount = (scope === 'home' ? list : candidates(ctx, 'home')).filter((c) => isFavorited(c.item)).length;
+    if (favCount >= FAV_HOME_MIN) { list = list.filter((c) => isFavorited(c.item)); favOnly = true; }
   }
   const id = newId(ctx, now);
   streamsOf(ctx).set(id, { id, scope, favOnly, at: now, pool: list, known: new Set(list.map((c) => c.first)), emitted: [], dealtDown: new Map(), recent: [], profile, done: false });
@@ -178,13 +184,14 @@ function lastCard(ctx, s) {
 function joinArrivals(ctx, s, now) {
   const { db } = ctx;
   const reels = s.scope === 'reels';
+  const vids = videosOnly(s.scope);
   const home = !!s.favOnly;
   const kept = home ? new Set(db.prepare(`SELECT DISTINCT j.value v FROM posts p, json_each(p.items) j WHERE p.saved = 1 OR p.pinned = 1`).all().map((r) => r.v)) : new Set();
   const rows = (home
     ? db.prepare(`SELECT i.key, i.kind, i.folder, i.acct, i.seen_at, i.up, i.down, i.added_at, i.liked_at FROM items i JOIN accounts a ON a.id = i.acct
-      WHERE i.derived = 1 AND i.err IS NULL AND i.gone = 0 AND COALESCE(i.down, 0) = 0 ORDER BY i.key`).all().filter((it) => Number(it.up) >= 1 || kept.has(it.key))
+      WHERE i.derived = 1 AND i.err IS NULL AND i.gone = 0 AND COALESCE(i.down, 0) = 0 ${vids ? "AND i.kind = 'video'" : ''} ORDER BY i.key`).all().filter((it) => Number(it.up) >= 1 || kept.has(it.key))
     : db.prepare(`SELECT i.key, i.kind, i.folder, i.acct, i.seen_at, i.up, i.down, i.added_at, i.liked_at FROM items i JOIN accounts a ON a.id = i.acct
-      WHERE i.derived = 1 AND i.err IS NULL AND i.gone = 0 AND i.seen_at IS NULL AND i.added_at >= ? ${reels ? "AND i.kind = 'video'" : ''} ORDER BY i.key`).all(now - NEW_WINDOW))
+      WHERE i.derived = 1 AND i.err IS NULL AND i.gone = 0 AND i.seen_at IS NULL AND i.added_at >= ? ${reels || vids ? "AND i.kind = 'video'" : ''} ORDER BY i.key`).all(now - NEW_WINDOW))
     .map((it) => (kept.has(it.key) ? { ...it, kept: 1 } : it));
   const unknown = rows.filter((it) => !s.known.has(it.key) && !storiesFolder(it) && (home ? isFavorited(it) : isNew(it, now)));
   if (!unknown.length) return;
@@ -202,7 +209,7 @@ function joinArrivals(ctx, s, now) {
       const first = parseKeys(p)[0];
       if (!first || (first !== it.key && s.known.has(first))) continue;
       const fi = first === it.key ? it : getItem.get(first);
-      if (!fi || (home && !isFavorited(fi))) continue;
+      if (!fi || (home && !isFavorited(fi)) || (vids && fi.kind !== 'video')) continue;
       s.known.add(first);
       s.pool.push({ id: p.id, acct: p.acct, folder: fi.folder ?? '', status: p.status, up_at: p.up_at, pinned: p.pinned, first, item: fi });
     } else {
@@ -234,7 +241,7 @@ function refreshFront(ctx, s, now) {
 }
 
 function pickOne(ctx, s, now) {
-  const spaced = !s.profile && s.scope !== 'reels';
+  const spaced = !s.profile && s.scope !== 'reels' && !videosOnly(s.scope);
   const recent = new Set(s.recent.slice(-SPACING));
   if (!s.pool.length) return -1;
   if (s.profile) return 0;
@@ -246,7 +253,7 @@ function pickOne(ctx, s, now) {
   const sameFolder = (c) => prev == null || c.folder !== prev.folder;
   const both = (c) => kindOk(c) && sameFolder(c);
   const folderOk = s.pool.some(both) ? both : s.pool.some(kindOk) ? kindOk : s.pool.some(sameFolder) ? sameFolder : () => true;
-  const wOf = s.scope === 'all' ? (c) => allWeight(c.item, now) : (c) => weight(c.item, now, !!s.favOnly);
+  const wOf = baseOf(s.scope) === 'all' ? (c) => allWeight(c.item, now) : (c) => weight(c.item, now, !!s.favOnly);
   const base = (allowed) => s.pool.map((c) => (folderOk(c) && allowed(c) ? Math.max(wOf(c), 1e-9) : 0));
   // among the cards allowed here, new uploads and favorites go first, taking turns while both have one
   let group = null;
@@ -263,7 +270,7 @@ function pickOne(ctx, s, now) {
     }
     const front = {
       new: w.map((x, i) => (x > 0 && isNew(s.pool[i].item, now) ? x : 0)),
-      fav: w.map((x, i) => (x > 0 && s.scope !== 'all' && !isNew(s.pool[i].item, now) && isFav(s.pool[i].item, now) ? x : 0)),
+      fav: w.map((x, i) => (x > 0 && baseOf(s.scope) !== 'all' && !isNew(s.pool[i].item, now) && isFav(s.pool[i].item, now) ? x : 0)),
     };
     for (const g of s.lastGroup === 'new' ? ['fav', 'new'] : ['new', 'fav']) {
       if (front[g].some((x) => x > 0)) { group = g; return front[g]; }

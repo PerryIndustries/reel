@@ -1,6 +1,7 @@
 // The phone-facing API over HTTP: cards, feed paging, profile, comments, stories, activity, votes, switches.
 // Real engine on a temp data dir and a random port; rows are inserted straight into its db.
 import { test } from 'node:test';
+import fs from 'node:fs';
 import assert from 'node:assert/strict';
 import { startTestEngine, getJson, postJson, tempEnv, removeTempDir } from './helpers.js';
 import { loadConfig } from '../lib/config.js';
@@ -373,4 +374,29 @@ test('start backfills the heart time once, only for hearted files added in the l
   db.prepare("UPDATE items SET liked_at = NULL WHERE key = 'recent'").run();
   apiStart({ db });
   assert.equal(at('recent'), null, 'it runs once');
+});
+
+test('GET reels?from=home|all continues Home\'s own stream (videos only); no from is the Reels tab', async (t) => {
+  const e = await engine(t);
+  const { ctx, base } = e;
+  addAcct(ctx, 'a0');
+  addItem(ctx, 'k0'); addPost(ctx, { id: 'p0', acct: 'a0', keys: ['k0'] });
+  const scopeOf = async (qs) => { const r = await getJson(`${base}/reel/api/reels${qs}`); assert.equal(r.status, 200, JSON.stringify(r.body)); return ctx.feedStreams.get(r.body.stream).scope; };
+  assert.equal(await scopeOf('?from=home'), 'home-videos');
+  assert.equal(await scopeOf('?from=all'), 'all-videos');
+  assert.equal(await scopeOf(''), 'reels');
+  assert.equal(await scopeOf('?from=explore'), 'reels');
+});
+
+test('POST diag writes one line to the engine log with only short plain fields; a bad kind is a 400', async (t) => {
+  const e = await engine(t);
+  const { ctx, base } = e;
+  const r = await postJson(`${base}/reel/api/diag`, { kind: 'frozen', item: 'abc#c1', rate: 2, ov: true, t: 3.5, junk: { a: 1 }, long: 'x'.repeat(500) });
+  assert.equal(r.status, 200);
+  const line = fs.readFileSync(ctx.log.file, 'utf8').split('\n').find((l) => l.includes('phone frozen'));
+  assert.ok(line, 'logged');
+  const extra = JSON.parse(line.slice(line.indexOf('{')));
+  assert.deepEqual({ ...extra, long: extra.long.length }, { kind: 'frozen', item: 'abc#c1', rate: 2, ov: true, t: 3.5, long: 80 });
+  assert.equal((await postJson(`${base}/reel/api/diag`, { kind: 'Frozen Video!' })).status, 400);
+  assert.equal((await postJson(`${base}/reel/api/diag`, {})).status, 400);
 });

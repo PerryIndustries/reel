@@ -102,7 +102,9 @@ export function routes(router, ctx) {
 
   router.add('GET', '/reel/api/feed', (req, res, params, query) => paged('home', query, Date.now()));
   router.add('GET', '/reel/api/all', (req, res, params, query) => paged('all', query, Date.now()));
-  router.add('GET', '/reel/api/reels', (req, res, params, query) => paged('reels', query, Date.now()));
+  // ?from=home|all: the reels viewer opened from a Home video continues with Home's own picks (videos only)
+  const reelScope = (from) => (from === 'home' ? 'home-videos' : from === 'all' ? 'all-videos' : 'reels');
+  router.add('GET', '/reel/api/reels', (req, res, params, query) => paged(reelScope(query.from), query, Date.now()));
   router.add('GET', '/reel/api/explore', (req, res, params, query) => paged('explore', query, Date.now()));
 
   router.add('GET', '/reel/api/acct/:id', (req, res, params, query) => {
@@ -208,6 +210,18 @@ export function routes(router, ctx) {
     return { ok: true };
   });
 
+  // The phone reports a playback problem it saw (a frozen picture, and whether the nudge brought it back): one line in
+  // the engine log, nothing stored.
+  router.add('POST', '/reel/api/diag', (req, res, params, query, body) => {
+    if (!body || typeof body.kind !== 'string' || !/^[a-z-]{1,20}$/.test(body.kind)) throw new HttpError(400, 'kind must be a short word');
+    const keep = {};
+    for (const [k, v] of Object.entries(body).slice(0, 16)) {
+      if (typeof v === 'number' || typeof v === 'boolean') keep[k] = v;
+      else if (typeof v === 'string') keep[k] = v.slice(0, 80);
+    }
+    ctx.log('info', `phone ${body.kind}`, keep);
+    return { ok: true };
+  });
   router.add('POST', '/reel/api/seen', (req, res, params, query, body) => {
     if (!body || !Array.isArray(body.items) || !body.items.every((k) => typeof k === 'string')) {
       throw new HttpError(400, 'items must be an array of item keys');

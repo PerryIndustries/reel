@@ -863,3 +863,52 @@ test('allWeight: never seen is ALL_UNSEEN, just seen is near 0, hearts change no
   assert.ok(allWeight({ seen_at: T - 60_000 }, T) < 0.01);
   assert.equal(allWeight({ seen_at: T - D, up: 0 }, T), allWeight({ seen_at: T - D, up: 9, liked_at: T - H }, T));
 });
+
+// A video tapped on Home: the reels after it follow Home's own button (REEL-4, Perry 2026-12-07: "the reel feed when
+// I've clicked a video isn't applying the home page stuff"). Fails if home-videos deals an unhearted or thumbed-down
+// video, a photo, or ignores videos in plain posts; if all-videos leaves out unhearted videos or deals a photo.
+test('home-videos is Liked\'s videos only (hearted, never thumbed down); all-videos is every video, new uploads first', (t) => {
+  const ctx = makeCtx(t, 71);
+  for (let a = 0; a < 4; a++) {
+    addAcct(ctx, `a${a}`);
+    for (let i = 0; i < 6; i++) addFile(ctx, `favph${a}_${i}`, `a${a}`, { up: 1 }); // 24 hearted photos: Home is favorites only
+    addFile(ctx, `favvid${a}`, `a${a}`, { up: 2, kind: 'video', postKind: a % 2 ? 'reel' : 'post' });
+    addFile(ctx, `plainvid${a}`, `a${a}`, { kind: 'video', postKind: 'reel' });
+    addFile(ctx, `downvid${a}`, `a${a}`, { up: 3, down: 1, kind: 'video', postKind: 'reel' });
+    addFile(ctx, `newvid${a}`, `a${a}`, { kind: 'video', postKind: 'reel', seenAt: null, addedAt: T - H });
+  }
+  const hv = drain(ctx, 'home-videos').map(firstKey).sort();
+  assert.deepEqual(hv, [0, 1, 2, 3].map((a) => `favvid${a}`).sort(), 'Liked: hearted videos only, from posts and reels alike');
+  const av = drain(ctx, 'all-videos').map(firstKey);
+  assert.deepEqual([...av].sort(), [0, 1, 2, 3].flatMap((a) => [`favvid${a}`, `plainvid${a}`, `newvid${a}`]).sort(), 'All: every video not thumbed down');
+  assert.deepEqual(av.slice(0, 4).sort(), [0, 1, 2, 3].map((a) => `newvid${a}`), 'new uploads lead All\'s videos');
+});
+
+test('home-videos with fewer than FAV_HOME_MIN favorites overall is Home\'s normal mix of videos, like Home itself', (t) => {
+  const ctx = makeCtx(t, 72);
+  addAcct(ctx, 'a0');
+  addFile(ctx, 'fav', 'a0', { up: 1, kind: 'video', postKind: 'reel' });
+  addFile(ctx, 'plain', 'a0', { kind: 'video', postKind: 'reel' });
+  addFile(ctx, 'photo', 'a0');
+  assert.deepEqual(drain(ctx, 'home-videos').map(firstKey).sort(), ['fav', 'plain']);
+});
+
+// fails if all-videos draws with Home's heart weight instead of All's (hearts would lead, as in Liked)
+test('all-videos draws like All: hearts give no head start, never-seen videos lead', (t) => {
+  const ctx = makeCtx(t, 73);
+  for (let a = 0; a < 5; a++) {
+    addAcct(ctx, `a${a}`);
+    for (let i = 0; i < 2; i++) {
+      addFile(ctx, `hearted${a}_${i}`, `a${a}`, { up: 9, kind: 'video', postKind: 'reel', folder: `f${i}` });
+      addFile(ctx, `unseen${a}_${i}`, `a${a}`, { kind: 'video', postKind: 'reel', seenAt: null, folder: `f${i}` });
+    }
+  }
+  let unseen = 0;
+  for (let r = 0; r < 20; r++) {
+    ctx.db.exec('BEGIN');
+    try {
+      unseen += page(ctx, newStream(ctx, 'all-videos', T), null, T).cards.slice(0, 5).filter((c) => firstKey(c).startsWith('unseen')).length;
+    } finally { ctx.db.exec('ROLLBACK'); ctx.feedStreams.clear(); }
+  }
+  assert.ok(unseen / 100 > 0.65, `never-seen share of the first 5: ${unseen / 100}`);
+});
