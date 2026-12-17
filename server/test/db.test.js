@@ -97,3 +97,10 @@ test('one post\'s comments are read through an index, not a scan of every commen
   const plan = db.prepare('EXPLAIN QUERY PLAN SELECT * FROM comments WHERE post = ? ORDER BY at, id').all('p1').map((r) => r.detail).join(' | ');
   assert.match(plan, /USING INDEX comments_post/);
 });
+
+test('the database is cached in the process (64 MB), not re-read from the file', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'reel-cache-'));
+  const db = openDb(path.join(dir, 'reel.db'));
+  t.after(() => { db.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  assert.equal(db.prepare('PRAGMA cache_size').get().cache_size, -65536);
+});

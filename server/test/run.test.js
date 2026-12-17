@@ -7,7 +7,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
-import { computeBackoff, stopChild, needsSelfRestart, watchdogStep, probeStatus } from '../run.js';
+import { computeBackoff, stopChild, needsSelfRestart, watchdogStep, probeStatus, raisePriority } from '../run.js';
 import { makeLog } from '../lib/log.js';
 import { tempEnv, removeTempDir } from './helpers.js';
 
@@ -141,4 +141,11 @@ test('probeStatus: true when the engine answers, false when it holds the port bu
   const port = closed.address().port;
   await new Promise((r) => closed.close(r));
   assert.equal(await probeStatus(port, '127.0.0.1', 500), false);
+});
+
+test('raisePriority asks for above-normal priority, and a refusal is not fatal', () => {
+  const calls = [];
+  assert.equal(raisePriority(4242, (pid, pr) => calls.push([pid, pr])), true);
+  assert.deepEqual(calls, [[4242, os.constants.priority.PRIORITY_ABOVE_NORMAL]]);
+  assert.equal(raisePriority(4242, () => { throw new Error('EACCES'); }), false);
 });

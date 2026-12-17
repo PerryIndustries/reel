@@ -3,10 +3,13 @@
 // - every 2 min checks `git rev-parse HEAD` of the checkout and restarts it when HEAD moved
 // - every minute asks the engine for /reel/api/status; 3 misses in a row (no answer in 10 s) = hung, so it is
 //   stopped and restarted like a crash (a frozen engine keeps its port but answers nothing, and never exits)
+// - runs the engine above normal priority, so renders and other busy programs on the PC cannot starve the feed
+//   (its ffmpeg children still start at normal priority)
 // - refuses to start a second copy when the engine port already listens
 // - logs to <data>/logs/supervisor.log
 //   node server/run.js
 import net from 'node:net';
+import os from 'node:os';
 import http from 'node:http';
 import path from 'node:path';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
@@ -66,6 +69,16 @@ export function stopChild(child, platform = process.platform, spawn_ = spawnSync
 // Whether a HEAD change touched the supervisor itself (it never reloads its own code, so it must replace itself).
 export function needsSelfRestart(changedFiles) {
   return (changedFiles ?? []).some((f) => /(^|\/)server\/run\.js$/.test(String(f).split(String.fromCharCode(92)).join("/")));
+}
+
+// Puts the engine one step above normal priority. Returns true when it was set.
+export function raisePriority(pid, setPriority = os.setPriority) {
+  try {
+    setPriority(pid, os.constants.priority.PRIORITY_ABOVE_NORMAL);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function portListening(port, host = '127.0.0.1', timeoutMs = 1500) {
@@ -146,7 +159,8 @@ async function supervise() {
     child = spawn(process.execPath, [mainPath], {
       env: process.env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
     });
-    log('info', `engine started pid=${child.pid} head=${head ?? 'unknown'}`);
+    const raised = child.pid ? raisePriority(child.pid) : false;
+    log('info', `engine started pid=${child.pid} head=${head ?? 'unknown'} priority=${raised ? 'above-normal' : 'normal'}`);
     pipeLines(child.stdout, 'out');
     pipeLines(child.stderr, 'err');
     child.on('error', (e) => log('error', `engine spawn error: ${e.message}`));

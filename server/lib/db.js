@@ -149,6 +149,10 @@ export function openDb(dbPath) {
   db.exec('PRAGMA journal_mode = WAL');
   db.exec('PRAGMA busy_timeout = 5000');
   db.exec('PRAGMA synchronous = NORMAL');
+  // Keep the whole database in this process (13 MB in 12-2026; SQLite's default is 2 MB). With the default, every
+  // scan re-read the file, and when the PC is busy Windows drops it from its file cache: reads of 5k posts took 3-8 s.
+  db.exec('PRAGMA cache_size = -65536');
+  db.exec('PRAGMA temp_store = MEMORY');
   db.exec(SCHEMA);
   return db;
 }
