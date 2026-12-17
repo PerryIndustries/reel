@@ -7,7 +7,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
-import { computeBackoff, stopChild, needsSelfRestart } from '../run.js';
+import { computeBackoff, stopChild, needsSelfRestart, watchdogStep, probeStatus } from '../run.js';
 import { makeLog } from '../lib/log.js';
 import { tempEnv, removeTempDir } from './helpers.js';
 
@@ -109,4 +109,36 @@ test('needsSelfRestart is true only when server/run.js changed', () => {
   assert.equal(needsSelfRestart(['server' + String.fromCharCode(92) + 'run.js']), true);
   assert.equal(needsSelfRestart(['server/main.js', 'server/lib/run.js', 'docs/server/run.js.md']), false);
   assert.equal(needsSelfRestart([]), false);
+});
+
+test('watchdogStep stops the engine only after 3 unanswered checks in a row', () => {
+  const up = 10 * 60_000;
+  let m = 0;
+  let r = watchdogStep(m, false, up); assert.deepEqual(r, { misses: 1, hung: false }); m = r.misses;
+  r = watchdogStep(m, false, up); assert.deepEqual(r, { misses: 2, hung: false }); m = r.misses;
+  r = watchdogStep(m, false, up); assert.deepEqual(r, { misses: 0, hung: true });
+});
+
+test('watchdogStep: an answer resets the count, and a fresh engine is left alone', () => {
+  assert.deepEqual(watchdogStep(2, true, 10 * 60_000), { misses: 0, hung: false });
+  assert.deepEqual(watchdogStep(2, false, 60_000), { misses: 0, hung: false });
+  assert.deepEqual(watchdogStep(2, false, 3 * 60_000), { misses: 0, hung: true });
+});
+
+test('probeStatus: true when the engine answers, false when it holds the port but never answers', async (t) => {
+  const ok = http.createServer((req, res) => { res.statusCode = req.url === '/reel/api/status' ? 200 : 404; res.end('{}'); });
+  const held = [];
+  const hung = http.createServer((req) => { held.push(req); });
+  await new Promise((r) => ok.listen(0, '127.0.0.1', r));
+  await new Promise((r) => hung.listen(0, '127.0.0.1', r));
+  t.after(() => { ok.close(); for (const q of held) q.socket.destroy(); hung.close(); });
+  assert.equal(await probeStatus(ok.address().port, '127.0.0.1', 2000), true);
+  const t0 = Date.now();
+  assert.equal(await probeStatus(hung.address().port, '127.0.0.1', 500), false);
+  assert.ok(Date.now() - t0 < 2000, 'gives up at the timeout');
+  const closed = http.createServer();
+  await new Promise((r) => closed.listen(0, '127.0.0.1', r));
+  const port = closed.address().port;
+  await new Promise((r) => closed.close(r));
+  assert.equal(await probeStatus(port, '127.0.0.1', 500), false);
 });

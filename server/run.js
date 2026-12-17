@@ -1,10 +1,13 @@
 // Supervisor: keeps `node main.js` running.
 // - restarts it when it exits, waiting 2 s doubling to 60 s (reset after 10 min up)
 // - every 2 min checks `git rev-parse HEAD` of the checkout and restarts it when HEAD moved
+// - every minute asks the engine for /reel/api/status; 3 misses in a row (no answer in 10 s) = hung, so it is
+//   stopped and restarted like a crash (a frozen engine keeps its port but answers nothing, and never exits)
 // - refuses to start a second copy when the engine port already listens
 // - logs to <data>/logs/supervisor.log
 //   node server/run.js
 import net from 'node:net';
+import http from 'node:http';
 import path from 'node:path';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +18,33 @@ const MIN_BACKOFF = 2000;
 const MAX_BACKOFF = 60_000;
 const RESET_AFTER = 10 * 60_000;
 const HEAD_EVERY = 2 * 60_000;
+const PROBE_EVERY = 60_000;
+const PROBE_TIMEOUT = 10_000;
+const PROBE_GRACE = 3 * 60_000;
+const PROBE_STRIKES = 3;
+
+// One watchdog look. Returns the new miss count and whether to stop the engine as hung.
+// A fresh engine gets a grace period (startup work), and an answer of any kind resets the count.
+export function watchdogStep(misses, answered, upMs, { grace = PROBE_GRACE, strikes = PROBE_STRIKES } = {}) {
+  if (upMs < grace) return { misses: 0, hung: false };
+  if (answered) return { misses: 0, hung: false };
+  const n = misses + 1;
+  return n >= strikes ? { misses: 0, hung: true } : { misses: n, hung: false };
+}
+
+// Whether the engine answers GET /reel/api/status within timeoutMs (any HTTP status counts as an answer).
+export function probeStatus(port, host = '127.0.0.1', timeoutMs = PROBE_TIMEOUT) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+    const req = http.get({ host, port, path: '/reel/api/status', timeout: timeoutMs, agent: false }, (res) => {
+      res.resume();
+      done(true);
+    });
+    req.on('timeout', () => { req.destroy(); done(false); });
+    req.on('error', () => done(false));
+  });
+}
 
 // Wait before the next restart, given the previous wait (0 = none yet) and how long the child ran.
 export function computeBackoff(prevMs, upMs) {
@@ -112,6 +142,7 @@ async function supervise() {
   function launch() {
     if (stopping) return;
     startedAt = Date.now();
+    misses = 0;
     child = spawn(process.execPath, [mainPath], {
       env: process.env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
     });
@@ -147,6 +178,27 @@ async function supervise() {
     if (child) { restartNow = true; stopChild(child); }
     else if (selfRestart) handOver();
   }, HEAD_EVERY);
+
+  let misses = 0;
+  let probing = false;
+  setInterval(async () => {
+    if (!child || probing || stopping || !cfg.port) return;
+    probing = true;
+    const watched = child;
+    try {
+      const answered = await probeStatus(cfg.port);
+      if (child !== watched) return;
+      const r = watchdogStep(misses, answered, Date.now() - startedAt);
+      if (!answered && !r.hung) log('warn', `engine did not answer /reel/api/status within ${PROBE_TIMEOUT / 1000}s (${r.misses}/${PROBE_STRIKES})`);
+      misses = r.misses;
+      if (r.hung) {
+        log('error', `engine pid=${watched.pid} hung (${PROBE_STRIKES} status checks unanswered); stopping it to restart`);
+        stopChild(watched);
+      }
+    } finally {
+      probing = false;
+    }
+  }, PROBE_EVERY);
 
   const shutdown = () => {
     stopping = true;

@@ -139,6 +139,8 @@ CREATE INDEX IF NOT EXISTS posts_status_due ON posts(status, due_at);
 CREATE INDEX IF NOT EXISTS posts_acct ON posts(acct);
 CREATE INDEX IF NOT EXISTS items_acct ON items(acct);
 CREATE INDEX IF NOT EXISTS writer_jobs_next ON writer_jobs(status, prio, due_at);
+-- the feed, the activity tick and the writer read one post's comments all the time (54k rows: a scan was ~25 ms each)
+CREATE INDEX IF NOT EXISTS comments_post ON comments(post, at);
 `;
 
 export function openDb(dbPath) {

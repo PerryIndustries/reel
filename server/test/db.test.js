@@ -89,3 +89,11 @@ test('backupNightly copies at most once per day and keeps the newest 3', (t) => 
   const copy = open(path.join(dir, 'reel.db.bak.20261004'));
   assert.equal(copy.prepare('SELECT count(*) AS n FROM items').get().n, 1);
 });
+
+test('one post\'s comments are read through an index, not a scan of every comment', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'reel-idx-'));
+  const db = openDb(path.join(dir, 'reel.db'));
+  t.after(() => { db.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const plan = db.prepare('EXPLAIN QUERY PLAN SELECT * FROM comments WHERE post = ? ORDER BY at, id').all('p1').map((r) => r.detail).join(' | ');
+  assert.match(plan, /USING INDEX comments_post/);
+});
